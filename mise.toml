@@ -1,10 +1,10 @@
 [tools]
-prek = "0.5.10"
+prek = "0.5.11"
 stylua = "2.6.0"
 "aqua:Kampfkarren/selene" = "0.32.0"
 taplo = "0.10.0"
 oxfmt = "0.71.0"
-ruff = "0.17.5"
+ruff = "0.17.6"
 jactionlint = "v2.6.0"
 shellcheck = "0.11.0"
 "vfox:jdx/vfox-lua" = "5.1.5"
