@@ -1,3 +1,4 @@
+#:schema https://mise.jdx.dev/schema/mise.json
 [tools]
 prek = "0.5.12"
 stylua = "2.6.0"
@@ -27,6 +28,10 @@ run = [
 [tasks.smoke]
 description = "End-to-end test against the running Rex (run inside a Rex terminal)"
 run = "python3 tests/smoke.py"
+
+[settings]
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
+
 
 [settings.npm]
 package_manager = "aube"
