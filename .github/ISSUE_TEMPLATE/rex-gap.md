@@ -5,11 +5,7 @@ title: "rex gap: "
 labels: rex-gap
 ---
 
-<!--
-Written for a cold handoff: the reader has none of the original context and
-runs a newer Rex. Every section stands alone, with concrete commands, paths
-and versions.
--->
+<!-- Written for a cold handoff (see .agents/skills/rex-gap/SKILL.md). -->
 
 ## Need
 
