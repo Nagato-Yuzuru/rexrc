@@ -6,7 +6,7 @@ local prefix = require("lib.prefix")
 local view = require("lib.view")
 local check = view.check
 
--- HACK: closes call the server, not the client's pane.close, which does nothing
+-- HACK(#16): closes call the server, not the client's pane.close, which does nothing
 -- when bound to a key (Rex feedback "pane.close key binding stopped working").
 
 local closers = {
