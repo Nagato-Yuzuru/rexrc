@@ -1,13 +1,13 @@
 #:schema https://mise.jdx.dev/schema/mise.json
 [tools]
-prek = "0.5.12"
+prek = "0.6.0"
 stylua = "2.6.0"
-"aqua:Kampfkarren/selene" = "0.32.0"
+"aqua:Kampfkarren/selene" = "0.33.0"
 taplo = "0.10.0"
 oxfmt = "0.71.0"
 ruff = "0.17.6"
-jactionlint = "v2.7.0"
-shellcheck = "0.11.0"
+jactionlint = "v2.7.1"
+shellcheck = "0.12.0"
 "vfox:jdx/vfox-lua" = "5.1.5"
 
 [tasks.setup-hooks]
