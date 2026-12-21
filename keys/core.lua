@@ -46,5 +46,6 @@ bind("shift+[", "client.prompt.previous") -- {
 bind("shift+]", "client.prompt.next") -- }
 
 -- Misc
+bind("shift+/", "client.key_hints.show") -- ?  list-keys
 bind("shift+;", "client.palette.toggle") -- :
 bind("r", "client.config.reload")
