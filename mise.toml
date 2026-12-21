@@ -6,7 +6,7 @@ stylua = "2.6.0"
 taplo = "0.10.0"
 oxfmt = "0.71.0"
 ruff = "0.17.6"
-jactionlint = "v2.7.1"
+arbitre = "v3.0.0"
 shellcheck = "0.12.0"
 "vfox:jdx/vfox-lua" = "5.1.5"
 
