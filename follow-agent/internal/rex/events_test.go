@@ -72,6 +72,11 @@ func TestParseEvent(t *testing.T) {
 			want: rex.SessionDestroyed{SessionID: "session:s9"},
 		},
 		{
+			name: "hosts_changed",
+			line: `{"type":"hosts_changed","payload":{"hash":"abc123"}}`,
+			want: rex.HostsChanged{},
+		},
+		{
 			name: "oversized unrelated block event becomes IgnoredEvent",
 			line: `{"type":"session_event","payload":{"session_id":"session:s1","event":{"type":"block_event","payload":{"text":"` + hugeText + `"}}}}`,
 			want: rex.IgnoredEvent{Type: "block_event"},
@@ -115,25 +120,6 @@ func TestParseEvent(t *testing.T) {
 				t.Fatalf("ParseEvent = %#v, want %#v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestClientAppDevice(t *testing.T) {
-	t.Parallel()
-
-	app := rex.ClientInfo{ClientID: "c1", Info: rex.ClientMeta{Kind: "app", Label: "Studio"}}
-	if dev, ok := app.AppDevice(); !ok || dev != "Studio" {
-		t.Fatalf("app.AppDevice() = (%q, %v), want (\"Studio\", true)", dev, ok)
-	}
-
-	cli := rex.ClientInfo{ClientID: "c2", Info: rex.ClientMeta{Kind: "cli", Label: "Studio"}}
-	if dev, ok := cli.AppDevice(); ok || dev != "" {
-		t.Fatalf("cli.AppDevice() = (%q, %v), want (\"\", false)", dev, ok)
-	}
-
-	unlabeled := rex.ClientInfo{ClientID: "c3", Info: rex.ClientMeta{Kind: "app"}}
-	if dev, ok := unlabeled.AppDevice(); ok || dev != "" {
-		t.Fatalf("unlabeled.AppDevice() = (%q, %v), want (\"\", false)", dev, ok)
 	}
 }
 

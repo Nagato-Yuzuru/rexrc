@@ -1,0 +1,151 @@
+{
+  "type": "object",
+  "properties": {
+    "allow": {
+      "type": ["null", "array"],
+      "items": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "Network hostname glob (such as *.example.ts.net) or local Unix socket path glob (such as unix:///tmp/lab-*.sock).",
+            "minLength": 1
+          },
+          "host_id": {
+            "type": "string",
+            "description": "Persistent remote server.status host_id UUID.",
+            "minLength": 1
+          },
+          "account": {
+            "type": "string",
+            "description": "Remote OS account name reported by server.whoami.",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": ["endpoint"]
+          },
+          {
+            "required": ["host_id"]
+          }
+        ]
+      },
+      "description": "Remote server rules allowed to receive this Mac's forwarded SSH agent."
+    },
+    "deny": {
+      "type": ["null", "array"],
+      "items": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "Network hostname glob (such as *.example.ts.net) or local Unix socket path glob (such as unix:///tmp/lab-*.sock).",
+            "minLength": 1
+          },
+          "host_id": {
+            "type": "string",
+            "description": "Persistent remote server.status host_id UUID.",
+            "minLength": 1
+          },
+          "account": {
+            "type": "string",
+            "description": "Remote OS account name reported by server.whoami.",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": ["endpoint"]
+          },
+          {
+            "required": ["host_id"]
+          }
+        ]
+      },
+      "description": "Remote server rules denied even when matched by an allow rule."
+    },
+    "devices": {
+      "type": "object",
+      "description": "Per-Mac allow and deny rules keyed by macOS ComputerName.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "allow": {
+            "type": ["null", "array"],
+            "items": {
+              "type": "object",
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "description": "Network hostname glob (such as *.example.ts.net) or local Unix socket path glob (such as unix:///tmp/lab-*.sock).",
+                  "minLength": 1
+                },
+                "host_id": {
+                  "type": "string",
+                  "description": "Persistent remote server.status host_id UUID.",
+                  "minLength": 1
+                },
+                "account": {
+                  "type": "string",
+                  "description": "Remote OS account name reported by server.whoami.",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "required": ["endpoint"]
+                },
+                {
+                  "required": ["host_id"]
+                }
+              ]
+            },
+            "description": "Additional allow rules active only on this Mac."
+          },
+          "deny": {
+            "type": ["null", "array"],
+            "items": {
+              "type": "object",
+              "properties": {
+                "endpoint": {
+                  "type": "string",
+                  "description": "Network hostname glob (such as *.example.ts.net) or local Unix socket path glob (such as unix:///tmp/lab-*.sock).",
+                  "minLength": 1
+                },
+                "host_id": {
+                  "type": "string",
+                  "description": "Persistent remote server.status host_id UUID.",
+                  "minLength": 1
+                },
+                "account": {
+                  "type": "string",
+                  "description": "Remote OS account name reported by server.whoami.",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "required": ["endpoint"]
+                },
+                {
+                  "required": ["host_id"]
+                }
+              ]
+            },
+            "description": "Additional deny rules active only on this Mac."
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "follow-agent policy",
+  "description": "Allow and deny rules controlling which remote Rex servers may receive this Mac's forwarded SSH agent.",
+  "additionalProperties": false
+}

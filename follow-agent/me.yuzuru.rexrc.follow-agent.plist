@@ -11,8 +11,6 @@
 		<string>/Users/REPLACE_USER/.config/rex/follow-agent/follow-agent</string>
 		<string>--agent</string>
 		<string>/Users/REPLACE_USER/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock</string>
-		<string>--host</string>
-		<string>REPLACE_HOST</string>
 	</array>
 
 	<key>RunAtLoad</key>

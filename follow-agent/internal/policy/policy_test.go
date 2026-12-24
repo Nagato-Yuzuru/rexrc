@@ -1,0 +1,424 @@
+package policy_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
+)
+
+func TestUnixSocketPath(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		raw      string
+		wantPath string
+		wantOK   bool
+	}{
+		{"unix:///tmp/linux-lab-rex.sock", "/tmp/linux-lab-rex.sock", true},
+		{"UNIX:/tmp/linux-lab-rex.sock", "/tmp/linux-lab-rex.sock", true},
+		{"unix:///Users/yuzuru/Library/Application%20Support/rex/server.sock", "/Users/yuzuru/Library/Application Support/rex/server.sock", true},
+		{"unix:///tmp/lab-?.sock", "/tmp/lab-?.sock", true},
+		{"/tmp//linux-lab.sock", "/tmp/linux-lab.sock", true},
+		{"./local.sock", "local.sock", true},
+		{"unix://remote-host/tmp/rex.sock", "", false},
+		{"mbp4colas-rex.tail43b480.ts.net", "", false},
+		{"https://rex.tail43b480.ts.net", "", false},
+		{"", "", false},
+	}
+
+	for _, tc := range tests {
+		gotPath, gotOK := policy.UnixSocketPath(tc.raw)
+		if gotPath != tc.wantPath || gotOK != tc.wantOK {
+			t.Fatalf("UnixSocketPath(%q) = (%q, %v), want (%q, %v)", tc.raw, gotPath, gotOK, tc.wantPath, tc.wantOK)
+		}
+	}
+}
+
+func TestParseValidationErrors(t *testing.T) {
+	t.Parallel()
+
+	badDocs := []struct {
+		name string
+		toml string
+	}{
+		{
+			name: "malformed toml",
+			toml: `[[allow` + "\n",
+		},
+		{
+			name: "unknown top-level key",
+			toml: `
+allowlist = [{ endpoint = "*.ts.net" }]
+`,
+		},
+		{
+			name: "unknown rule key typo",
+			toml: `
+[[allow]]
+endpiont = "*.ts.net"
+`,
+		},
+		{
+			name: "account-only rule without endpoint or host_id",
+			toml: `
+[[allow]]
+account = "yuzuru"
+`,
+		},
+		{
+			name: "malformed glob pattern",
+			toml: `
+[[allow]]
+endpoint = "unix:///tmp/lab-[unclosed.sock"
+`,
+		},
+		{
+			name: "blank account would widen the rule",
+			toml: `
+[[allow]]
+endpoint = "*.ts.net"
+account = " "
+`,
+		},
+		{
+			name: "blank host_id would widen the rule",
+			toml: `
+[[allow]]
+endpoint = "*.ts.net"
+host_id = ""
+`,
+		},
+		{
+			name: "non-string account",
+			toml: `
+[[allow]]
+endpoint = "*.ts.net"
+account = 501
+`,
+		},
+		{
+			name: "home-relative socket path never matches a saved endpoint",
+			toml: `
+[[deny]]
+endpoint = "~/tunnels/prod.sock"
+`,
+		},
+		{
+			name: "invalid rule in another device section is still rejected",
+			toml: `
+[devices.OtherMac]
+allow = [{ account = "yuzuru" }]
+`,
+		},
+	}
+
+	for _, tc := range badDocs {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := policy.Parse([]byte(tc.toml), "Laptop")
+			if !errors.Is(err, policy.ErrInvalidConfig) {
+				t.Fatalf("Parse error = %v, want errors.Is(_, ErrInvalidConfig)", err)
+			}
+		})
+	}
+}
+
+func TestPolicyMatchingAndProbeGates(t *testing.T) {
+	t.Parallel()
+
+	doc := `
+[[allow]]
+endpoint = "*.tail43b480.ts.net"
+account = "yuzuru"
+
+[[allow]]
+endpoint = "unix:///tmp/linux-lab-*.sock"
+host_id = "host-lab-1"
+account = "yuzuru"
+
+[[deny]]
+endpoint = "untrusted.tail43b480.ts.net"
+
+[devices.Laptop]
+allow = [
+  { endpoint = "192.168.1.*:7297", host_id = "host-lan-1" },
+]
+deny = [
+  { host_id = "host-revoked" },
+]
+
+[devices.WorkMac]
+allow = [
+  { endpoint = "corp.example.com" },
+]
+`
+	pol, err := policy.Parse([]byte(doc), "Laptop")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	// Pre-probe filtering: unmatched or unconditionally denied endpoints are never probed.
+	if pol.NeedsProbe("stranger.example.com") {
+		t.Fatal("NeedsProbe(stranger.example.com) = true, want false")
+	}
+	if pol.NeedsProbe("corp.example.com") {
+		t.Fatal("NeedsProbe(corp.example.com) = true on Laptop, want false (scoped to WorkMac)")
+	}
+	if pol.NeedsProbe("untrusted.tail43b480.ts.net") {
+		t.Fatal("NeedsProbe(untrusted.tail43b480.ts.net) = true, want false (unconditional deny)")
+	}
+	if !pol.NeedsProbe("mbp4colas-rex.tail43b480.ts.net") {
+		t.Fatal("NeedsProbe(mbp4colas-rex.tail43b480.ts.net) = false, want true")
+	}
+	if !pol.NeedsProbe("https://mbp4colas-rex.tail43b480.ts.net") {
+		t.Fatal("NeedsProbe(https://mbp4colas-rex.tail43b480.ts.net) = false, want true")
+	}
+	if !pol.NeedsProbe("/tmp/linux-lab-main.sock") {
+		t.Fatal("NeedsProbe(/tmp/linux-lab-main.sock) = false, want true")
+	}
+
+	// Account requirement detection avoids calling server.whoami when no rule checks account.
+	if !pol.NeedsAccount("mbp4colas-rex.tail43b480.ts.net", "host-colas") {
+		t.Fatal("NeedsAccount for tailnet host = false, want true")
+	}
+	if pol.NeedsAccount("192.168.1.20:7297", "host-lan-1") {
+		t.Fatal("NeedsAccount for LAN rule without account = true, want false")
+	}
+
+	cases := []struct {
+		name   string
+		target policy.Target
+		want   bool
+	}{
+		{
+			name:   "bare tailnet endpoint with matching account",
+			target: policy.Target{Endpoint: "mbp4colas-rex.tail43b480.ts.net", HostID: "host-colas", Account: "yuzuru"},
+			want:   true,
+		},
+		{
+			name:   "https tailnet endpoint with matching account",
+			target: policy.Target{Endpoint: "https://mbp4colas-rex.tail43b480.ts.net", HostID: "host-colas", Account: "yuzuru"},
+			want:   true,
+		},
+		{
+			name:   "tailnet endpoint with wrong remote account (e.g. shared rex account)",
+			target: policy.Target{Endpoint: "mbp4colas-rex.tail43b480.ts.net", HostID: "host-colas", Account: "rex"},
+			want:   false,
+		},
+		{
+			name:   "tailnet endpoint vetoed by device deny host_id",
+			target: policy.Target{Endpoint: "mbp4colas-rex.tail43b480.ts.net", HostID: "host-revoked", Account: "yuzuru"},
+			want:   false,
+		},
+		{
+			name:   "unix socket matching path, host_id, and account",
+			target: policy.Target{Endpoint: "unix:///tmp/linux-lab-dev.sock", HostID: "host-lab-1", Account: "yuzuru"},
+			want:   true,
+		},
+		{
+			name:   "unix socket pointing to unexpected host_id is rejected",
+			target: policy.Target{Endpoint: "unix:///tmp/linux-lab-dev.sock", HostID: "host-impostor", Account: "yuzuru"},
+			want:   false,
+		},
+		{
+			name:   "device-scoped LAN rule with port",
+			target: policy.Target{Endpoint: "192.168.1.42:7297", HostID: "host-lan-1", Account: "other"},
+			want:   true,
+		},
+		{
+			name:   "device-scoped LAN rule rejects wrong port",
+			target: policy.Target{Endpoint: "192.168.1.42:8080", HostID: "host-lan-1", Account: "other"},
+			want:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := pol.Allows(tc.target); got != tc.want {
+				t.Fatalf("Allows(%+v) = %v, want %v", tc.target, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadMergesMultipleFilesAndFingerprintsChanges(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	sharedPath := filepath.Join(dir, "follow-agent.toml")
+	localPath := filepath.Join(dir, "follow-agent.local.toml")
+
+	sharedTOML := `
+[[allow]]
+endpoint = "*.tail43b480.ts.net"
+account = "yuzuru"
+`
+	if err := os.WriteFile(sharedPath, []byte(sharedTOML), 0o600); err != nil {
+		t.Fatalf("writing shared config: %v", err)
+	}
+
+	sources := []policy.Source{
+		{Path: sharedPath, Optional: true},
+		{Path: localPath, Optional: true},
+	}
+
+	pol1, fp1, err := policy.Load(sources, "Laptop")
+	if err != nil {
+		t.Fatalf("Load(initial): %v", err)
+	}
+	if !pol1.Allows(policy.Target{Endpoint: "box.tail43b480.ts.net", HostID: rex.HostID("h1"), Account: "yuzuru"}) {
+		t.Fatal("expected shared rule to allow box.tail43b480.ts.net")
+	}
+	if pol1.Allows(policy.Target{Endpoint: "unix:///tmp/lab.sock", HostID: rex.HostID("h2"), Account: "yuzuru"}) {
+		t.Fatal("did not expect local rule before local file exists")
+	}
+
+	statFP, err := policy.Stat(sources)
+	if err != nil {
+		t.Fatalf("Stat(unchanged): %v", err)
+	}
+	if !fp1.Equal(statFP) {
+		t.Fatal("expected unchanged fingerprint to match")
+	}
+
+	// Creating the optional local override changes fingerprint and merges allow + deny rules.
+	localTOML := `
+[[allow]]
+endpoint = "unix:///tmp/lab.sock"
+account = "yuzuru"
+
+[[deny]]
+host_id = "h1"
+`
+	if err := os.WriteFile(localPath, []byte(localTOML), 0o600); err != nil {
+		t.Fatalf("writing local config: %v", err)
+	}
+
+	statFP2, err := policy.Stat(sources)
+	if err != nil {
+		t.Fatalf("Stat(after local creation): %v", err)
+	}
+	if fp1.Equal(statFP2) {
+		t.Fatal("expected fingerprint change when optional local file appears")
+	}
+
+	pol2, _, err := policy.Load(sources, "Laptop")
+	if err != nil {
+		t.Fatalf("Load(merged): %v", err)
+	}
+	if pol2.Allows(policy.Target{Endpoint: "box.tail43b480.ts.net", HostID: rex.HostID("h1"), Account: "yuzuru"}) {
+		t.Fatal("expected local deny to veto h1")
+	}
+	if !pol2.Allows(policy.Target{Endpoint: "unix:///tmp/lab.sock", HostID: rex.HostID("h2"), Account: "yuzuru"}) {
+		t.Fatal("expected local allow to permit unix:///tmp/lab.sock")
+	}
+
+	// Explicit (non-optional) missing source must fail with ErrInvalidConfig.
+	missingRequired := []policy.Source{{Path: filepath.Join(dir, "missing.toml"), Optional: false}}
+	if _, _, err := policy.Load(missingRequired, "Laptop"); !errors.Is(err, policy.ErrInvalidConfig) {
+		t.Fatalf("Load(missing required) error = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestUnderspecifiedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	// A saved name without scheme or port can reach https:443, https:7297 and http:7297.
+	tests := []struct {
+		rule      string
+		saved     string
+		wantAllow bool // the rule, as an allow rule, admits saved
+		wantDeny  bool // the rule, as a deny rule, blocks saved
+	}{
+		{"prod.ts.net", "prod.ts.net", true, true},
+		{"https://prod.ts.net", "prod.ts.net", false, true},
+		{"prod.ts.net:7297", "prod.ts.net", false, true},
+		{"http://prod.ts.net:7297", "prod.ts.net", false, true},
+		{"prod.ts.net:8080", "prod.ts.net", false, false},
+		{"ssh://prod.ts.net", "prod.ts.net", false, false},
+		{"https://prod.ts.net:443", "https://prod.ts.net", true, true},
+		{"prod.ts.net:7297", "https://prod.ts.net", false, false},
+		{"https://prod.ts.net", "prod.ts.net:7297", false, true},
+		{"ssh://prod.ts.net:22", "ssh://prod.ts.net", true, true},
+		{"https://root@prod.ts.net", "https://prod.ts.net", false, true},
+		{"https://root@prod.ts.net", "https://bob@prod.ts.net", false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.rule+" vs "+tc.saved, func(t *testing.T) {
+			t.Parallel()
+			target := policy.Target{Endpoint: tc.saved, HostID: "h1"}
+
+			allow, err := policy.Parse([]byte("[[allow]]\nendpoint = \""+tc.rule+"\"\n"), "Laptop")
+			if err != nil {
+				t.Fatalf("Parse(allow): %v", err)
+			}
+			if got := allow.Allows(target); got != tc.wantAllow {
+				t.Errorf("as allow rule: Allows = %v, want %v", got, tc.wantAllow)
+			}
+
+			deny, err := policy.Parse([]byte("[[allow]]\nhost_id = \"h1\"\n[[deny]]\nendpoint = \""+tc.rule+"\"\n"), "Laptop")
+			if err != nil {
+				t.Fatalf("Parse(deny): %v", err)
+			}
+			if got := !deny.Allows(target); got != tc.wantDeny {
+				t.Errorf("as deny rule: denied = %v, want %v", got, tc.wantDeny)
+			}
+		})
+	}
+}
+
+func TestUnknownAccountTriggersDeny(t *testing.T) {
+	t.Parallel()
+
+	pol, err := policy.Parse([]byte(`
+allow = [{ endpoint = "*.ts.net" }]
+deny = [{ endpoint = "*.ts.net", account = "rex" }]
+`), "Laptop")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	for account, want := range map[string]bool{"": false, "rex": false, "alice": true} {
+		if got := pol.Allows(policy.Target{Endpoint: "box.ts.net", HostID: "h1", Account: account}); got != want {
+			t.Errorf("Allows(account %q) = %v, want %v", account, got, want)
+		}
+	}
+}
+
+func TestAmbiguousEndpointsAreRejected(t *testing.T) {
+	t.Parallel()
+
+	pol, err := policy.Parse([]byte(`
+allow = [{ endpoint = "*.ts.net" }, { host_id = "h1" }]
+`), "Laptop")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	tests := map[string]bool{
+		"box.ts.net":                   true,
+		"https://root@box.ts.net:443":  true,
+		"[fd7a::1]:7297":               true, // allowed by host_id
+		"/tmp/lab.sock":                true, // allowed by host_id
+		"evil.com#.ts.net":             false,
+		"https://evil.com#.ts.net":     false,
+		"https://evil.com?.ts.net":     false,
+		`https://evil.com\.ts.net`:     false,
+		"https://evil.com%23.ts.net":   false,
+		"https://evil.com#@box.ts.net": false,
+		"pair://evil.com#.ts.net":      false,
+		"unix://remote/tmp/x.sock":     false,
+		"~/tunnels/prod.sock":          false,
+	}
+	for endpoint, want := range tests {
+		if got := pol.Allows(policy.Target{Endpoint: endpoint, HostID: "h1"}); got != want {
+			t.Errorf("Allows(%q) = %v, want %v", endpoint, got, want)
+		}
+		if got := pol.NeedsProbe(endpoint); got != want {
+			t.Errorf("NeedsProbe(%q) = %v, want %v", endpoint, got, want)
+		}
+	}
+}

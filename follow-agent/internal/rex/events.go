@@ -14,6 +14,9 @@ var ErrInvalidEvent = errors.New("invalid rex event JSON")
 // Host is a Rex server label or endpoint passed to `rex -S`.
 type Host string
 
+// HostID identifies a Rex server's persistent machine and account state (`server.status.host_id`).
+type HostID string
+
 // SessionID identifies a session on a Rex server.
 type SessionID string
 
@@ -51,6 +54,50 @@ func (c ClientInfo) AppDevice() (Device, bool) {
 type Session struct {
 	SessionID SessionID `json:"session_id"`
 	Label     string    `json:"label"`
+}
+
+// ServerStatus holds identity and listener metadata returned by `server.status`.
+type ServerStatus struct {
+	HostID    HostID           `json:"host_id"`
+	Tailscale *TailscaleStatus `json:"tailscale"`
+	Listeners []ListenerStatus `json:"listeners"`
+}
+
+// TailscaleStatus holds built-in Tailscale listener metadata from `server.status`.
+type TailscaleStatus struct {
+	DNSName string `json:"dns_name"`
+}
+
+// ListenerStatus describes one listener entry from `server.status`.
+type ListenerStatus struct {
+	Endpoint  string   `json:"endpoint"`
+	Addresses []string `json:"addresses"`
+}
+
+// HostList is the output of `rex hosts list --json`.
+type HostList struct {
+	Home  HomeStatus        `json:"home"`
+	Hosts []ListedHostEntry `json:"hosts"`
+}
+
+// HomeStatus describes the user's Rex home server from `rex hosts list --json`.
+type HomeStatus struct {
+	Endpoint    string `json:"endpoint"`
+	ThisMachine bool   `json:"this_machine"`
+	Reached     bool   `json:"reached"`
+}
+
+// ListedHostEntry wraps a saved host in `rex hosts list --json`.
+type ListedHostEntry struct {
+	Host SavedHost `json:"host"`
+}
+
+// SavedHost describes one configured host in `rex hosts list --json`.
+type SavedHost struct {
+	ID        string   `json:"id"`
+	Label     string   `json:"label"`
+	Endpoints []string `json:"endpoints"`
+	HostID    HostID   `json:"host_id"`
 }
 
 // SessionView is the layout snapshot returned by `session.view`.
@@ -157,6 +204,11 @@ type SessionDestroyed struct {
 
 func (SessionDestroyed) isEvent() {}
 
+// HostsChanged fires when the server's saved host list changes.
+type HostsChanged struct{}
+
+func (HostsChanged) isEvent() {}
+
 // IgnoredEvent represents any valid Rex event outside follow-agent's domain.
 type IgnoredEvent struct {
 	Type string
@@ -206,6 +258,8 @@ func ParseEvent(line []byte) (Event, error) {
 			return nil, fmt.Errorf("decoding session_destroyed: %w: %v", ErrInvalidEvent, err)
 		}
 		return ev, nil
+	case "hosts_changed":
+		return HostsChanged{}, nil
 	default:
 		return IgnoredEvent{Type: outer.Type}, nil
 	}

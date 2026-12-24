@@ -15,7 +15,9 @@ import (
 func writeFakeRex(t *testing.T, scriptBody string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fake-rex")
-	content := "#!/bin/sh\nset -eu\n" + scriptBody + "\n"
+	content := "#!/bin/sh\nset -eu\n" +
+		`[ "$1" = "--autostart=false" ] || { echo "missing --autostart=false: $*" >&2; exit 2; }` + "\nshift\n" +
+		scriptBody + "\n"
 	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
 		t.Fatalf("writing fake rex: %v", err)
 	}
@@ -295,5 +297,87 @@ done
 	marker, err := os.ReadFile(orphanClosedFile)
 	if err != nil || string(marker) != "closed" {
 		t.Fatalf("CloseOrphanedForwards did not invoke --orphaned: marker=%q err=%v", string(marker), err)
+	}
+}
+
+func TestLocalClientDiscoveryAndIdentityCalls(t *testing.T) {
+	t.Parallel()
+
+	fakeBin := writeFakeRex(t, `
+case "$1" in
+hosts)
+	if [ "$2" != "list" ] || [ "$3" != "--json" ]; then
+		echo "unexpected hosts args: $*" >&2
+		exit 2
+	fi
+	echo '{"home":{"endpoint":"unix:///tmp/local.sock","this_machine":true,"reached":true},"hosts":[{"host":{"id":"host:1","label":"lab","endpoints":["unix:///tmp/lab.sock","lab.tail.ts.net"]}}]}'
+	;;
+api)
+	case "$3" in
+	server.status)
+		echo '{"host_id":"host-uuid-self","tailscale":{"dns_name":"self.tail.ts.net"},"listeners":[{"endpoint":"unix:///tmp/local.sock","addresses":["/tmp/local.sock"]}]}'
+		;;
+	server.whoami)
+		echo '{"principal":{"kind":"peer","transport":"unix","display":"uid 501"},"account":"yuzuru"}'
+		;;
+	*)
+		echo "unexpected local api method: $3" >&2
+		exit 2
+		;;
+	esac
+	;;
+*)
+	echo "unexpected args without -S: $*" >&2
+	exit 2
+	;;
+esac
+`)
+
+	localClient, err := rex.NewClient("", rex.WithBinary(fakeBin))
+	if err != nil {
+		t.Fatalf("NewClient(local): %v", err)
+	}
+
+	status, err := localClient.ServerStatus(t.Context())
+	if err != nil {
+		t.Fatalf("ServerStatus: %v", err)
+	}
+	if status.HostID != "host-uuid-self" || status.Tailscale == nil || status.Tailscale.DNSName != "self.tail.ts.net" {
+		t.Fatalf("ServerStatus = %#v", status)
+	}
+
+	account, err := localClient.ServerAccount(t.Context())
+	if err != nil {
+		t.Fatalf("ServerAccount: %v", err)
+	}
+	if account != "yuzuru" {
+		t.Fatalf("ServerAccount = %q, want yuzuru", account)
+	}
+
+	hosts, err := localClient.ListHosts(t.Context())
+	if err != nil {
+		t.Fatalf("ListHosts: %v", err)
+	}
+	if !hosts.Home.ThisMachine || len(hosts.Hosts) != 1 || len(hosts.Hosts[0].Host.Endpoints) != 2 {
+		t.Fatalf("ListHosts = %#v", hosts)
+	}
+}
+
+func TestOnlyLocalClientIgnoresRexServerVariable(t *testing.T) {
+	t.Setenv("REX_SERVER", "devbox.ts.net")
+	fakeBin := writeFakeRex(t, `printf '{"host_id":"%s"}' "${REX_SERVER-unset}"`)
+
+	for host, want := range map[rex.Host]rex.HostID{"": "unset", "mac-mini": "devbox.ts.net"} {
+		client, err := rex.NewClient(host, rex.WithBinary(fakeBin))
+		if err != nil {
+			t.Fatalf("NewClient(%q): %v", host, err)
+		}
+		status, err := client.ServerStatus(t.Context())
+		if err != nil {
+			t.Fatalf("ServerStatus(%q): %v", host, err)
+		}
+		if status.HostID != want {
+			t.Errorf("client %q ran rex with REX_SERVER=%q, want %q", host, status.HostID, want)
+		}
 	}
 }

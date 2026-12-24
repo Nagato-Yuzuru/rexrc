@@ -1,5 +1,6 @@
 __pycache__/
 /follow-agent/follow-agent
+/follow-agent.local.toml
 #--------------------------------------------------#
 # The following was generated with gitignore.nvim: #
 # Gitignore for the following technologies: JetBrains, Vim, Windows, Python, Lua, macOS

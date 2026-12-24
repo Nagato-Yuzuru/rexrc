@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,7 +62,8 @@ func WithForwardStopDelay(d time.Duration) Option {
 	}
 }
 
-// NewClient constructs a Client targeting host (`rex -S <host>`).
+// NewClient constructs a Client targeting host (`rex -S <host>`), or the local
+// server when host is empty.
 // It returns ErrBinaryNotFound if the `rex` binary cannot be resolved.
 func NewClient(host Host, opts ...Option) (*Client, error) {
 	c := &Client{
@@ -120,6 +122,51 @@ func (c *Client) ListClients(ctx context.Context) ([]ClientInfo, error) {
 		return nil, err
 	}
 	return resp.Clients, nil
+}
+
+// ServerStatus calls `server.status` on the target server.
+func (c *Client) ServerStatus(ctx context.Context) (ServerStatus, error) {
+	var status ServerStatus
+	if err := c.call(ctx, "server.status", nil, &status); err != nil {
+		return ServerStatus{}, err
+	}
+	return status, nil
+}
+
+// ServerAccount calls `server.whoami` and returns the OS account the server runs as.
+func (c *Client) ServerAccount(ctx context.Context) (string, error) {
+	var resp struct {
+		Account string `json:"account"`
+	}
+	if err := c.call(ctx, "server.whoami", nil, &resp); err != nil {
+		return "", err
+	}
+	return resp.Account, nil
+}
+
+// ListHosts runs `rex hosts list --json` to read saved remote hosts.
+func (c *Client) ListHosts(ctx context.Context) (HostList, error) {
+	callCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, defaultCallTimeout)
+		defer cancel()
+	}
+
+	cmd := c.command(callCtx, eventStopWaitDelay, "hosts", "list", "--json")
+	var stdout bytes.Buffer
+	var stderr tailBuffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return HostList{}, wrapExecError("rex hosts list", err, stderr.String())
+	}
+	var list HostList
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &list); err != nil {
+		return HostList{}, fmt.Errorf("decoding rex hosts list: %w: %v", ErrCommandFailed, err)
+	}
+	return list, nil
 }
 
 // ListSessions calls `session.list` on the target server.
@@ -328,12 +375,19 @@ func wasForceKilled(waitErr error, state *os.ProcessState) bool {
 }
 
 func (c *Client) command(ctx context.Context, waitDelay time.Duration, args ...string) *exec.Cmd {
-	var argv []string
+	// A monitor must not bring back a server that the user stopped.
+	argv := []string{"--autostart=false"}
 	if c.host != "" {
 		argv = append(argv, "-S", string(c.host))
 	}
 	argv = append(argv, args...)
 	cmd := exec.CommandContext(ctx, c.bin, argv...)
+	if c.host == "" {
+		// REX_SERVER would redirect commands meant for this machine's own server.
+		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+			return strings.HasPrefix(kv, "REX_SERVER=")
+		})
+	}
 	cmd.Cancel = func() error {
 		return cmd.Process.Signal(os.Interrupt)
 	}
