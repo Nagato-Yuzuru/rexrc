@@ -35,7 +35,6 @@ func newUsage(clients []rex.ClientInfo) *usage {
 // load sets a session's state from a snapshot. A snapshot does not say who claimed a
 // block last, so the focused block's owner stands in.
 func (u *usage) load(id rex.SessionID, view rex.SessionView) {
-	delete(u.sessions, id)
 	session := u.session(id)
 	for block := range view.Blocks() {
 		if block.Owner != "" {

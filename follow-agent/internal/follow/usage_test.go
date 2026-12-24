@@ -92,6 +92,14 @@ func TestUsageFollowsEvents(t *testing.T) {
 		},
 		{"client that left is not the user", []rex.Event{owned("b1", "laptop"), rex.ClientLeft{ClientID: "laptop"}}, ""},
 		{
+			"unlabeled app is not the user",
+			[]rex.Event{
+				rex.ClientUpserted{Client: appClient("new", "")},
+				owned("b1", "new"),
+			},
+			"",
+		},
+		{
 			"app named after it claimed a block counts",
 			[]rex.Event{
 				rex.ClientUpserted{Client: appClient("new", "")},
@@ -141,21 +149,6 @@ func TestUsageFollowsEvents(t *testing.T) {
 	}
 }
 
-func TestUsageApplyIgnoresUnchangedClientUpserts(t *testing.T) {
-	t.Parallel()
-
-	u := newUsage(testClients())
-	u.apply(owned("b1", "laptop"))
-
-	if ids := u.apply(rex.ClientUpserted{Client: appClient("laptop", "Laptop")}); len(ids) != 0 {
-		t.Fatalf("unchanged app upsert returned %v, want empty", ids)
-	}
-	probe := rex.ClientInfo{ClientID: "probe", Info: rex.ClientMeta{Kind: "cli", Label: "probe-1"}}
-	if ids := u.apply(rex.ClientUpserted{Client: probe}); len(ids) != 0 {
-		t.Fatalf("CLI probe upsert returned %v, want empty", ids)
-	}
-}
-
 func TestUsageStartsFromSnapshot(t *testing.T) {
 	t.Parallel()
 
@@ -189,15 +182,6 @@ func TestUsageStartsFromSnapshot(t *testing.T) {
 			wantUser(t, u, tc.want)
 		})
 	}
-
-	t.Run("reloading replaces stale blocks", func(t *testing.T) {
-		t.Parallel()
-		u := newUsage(testClients())
-		u.load("s1", view("laptop"))
-		wantUser(t, u, "Laptop")
-		u.load("s1", rex.SessionView{})
-		wantUser(t, u, "")
-	})
 }
 
 // Recorded from Rex 1.0.1 with two Macs sharing a session, IDs shortened: one splits

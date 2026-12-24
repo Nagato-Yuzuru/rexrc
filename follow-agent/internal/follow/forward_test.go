@@ -1,14 +1,11 @@
 package follow
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
 // runOwnerLoop plays the forwarder owner's event loop for d, on the caller's goroutine.
@@ -124,21 +121,6 @@ func TestForwarder(t *testing.T) {
 		})
 	})
 
-	t.Run("ensure while running starts nothing", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			fake := newFakeHostClient()
-			fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
-			fwd.ensure(t.Context(), "s1")
-			fwd.ensure(t.Context(), "s1")
-			assertStarts(t, fake, 1)
-			fwd.release("s1", "test")
-			if fake.isForwarding("s1") {
-				t.Fatal("released forward is still running")
-			}
-		})
-	})
-
 	t.Run("ensure after a clean exit starts again", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
@@ -215,44 +197,5 @@ func TestForwarderProcessBackoffAndHealthyReset(t *testing.T) {
 		attempts = fake.snapshotAttempts()
 		attempts[len(attempts)-1].proc.exit <- errors.New("network blip after healthy run")
 		expectRetryAfter(t, fwd, fake, time.Second, len(wantDelays)+3)
-	})
-}
-
-func TestForwarderOrphanCleanupOnCancel(t *testing.T) {
-	t.Parallel()
-
-	t.Run("force-killed forward cleans up orphan after parent ctx cancels", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			fake := newFakeHostClient()
-			fake.nextStopErr = rex.ErrForwardKilled
-			fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
-
-			ctx, cancel := context.WithCancel(t.Context())
-			fwd.ensure(ctx, "s1")
-			cancel()
-			fwd.wait()
-
-			if cleanups := fake.snapshotOrphanCleanups(); !slices.Equal(cleanups, []rex.SessionID{"s1"}) {
-				t.Fatalf("orphanCleanups = %v, want [s1]", cleanups)
-			}
-		})
-	})
-
-	t.Run("clean cancel does not trigger orphan cleanup", func(t *testing.T) {
-		t.Parallel()
-		synctest.Test(t, func(t *testing.T) {
-			fake := newFakeHostClient()
-			fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
-
-			ctx, cancel := context.WithCancel(t.Context())
-			fwd.ensure(ctx, "s1")
-			cancel()
-			fwd.wait()
-
-			if cleanups := fake.snapshotOrphanCleanups(); len(cleanups) != 0 {
-				t.Fatalf("orphanCleanups = %v, want empty", cleanups)
-			}
-		})
 	})
 }

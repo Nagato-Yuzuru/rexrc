@@ -668,4 +668,77 @@ func TestForceKilledForwardCleansUpOrphans(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("clean stop does not clean up orphans", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeHostClient()
+			fake.clients = []rex.ClientInfo{
+				appClient("c-laptop", "Laptop"),
+				appClient("c-studio", "Studio"),
+			}
+			fake.sessions = []rex.Session{{SessionID: "s1"}, {SessionID: "s2"}}
+			fake.setSinglePaneView("s1", "c-laptop")
+			fake.setSinglePaneView("s2", "c-laptop")
+
+			cancel, done := startTestHost(t, fake)
+			stream := <-fake.streams
+			synctest.Wait()
+
+			stream.events <- rex.BlockOwnerChanged{SessionID: "s1", BlockID: "b1", Owner: "c-studio"}
+			synctest.Wait()
+
+			cancel()
+			<-done
+			if cleanups := fake.snapshotOrphanCleanups(); len(cleanups) != 0 {
+				t.Fatalf("orphanCleanups = %v, want empty", cleanups)
+			}
+		})
+	})
+}
+
+func TestForwardCooldownIgnoresUnchangedClientUpserts(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{appClient("c-laptop", "Laptop")}
+		fake.sessions = []rex.Session{{SessionID: "s1"}}
+		fake.setSinglePaneView("s1", "c-laptop")
+		fake.startErr = errors.New("host busy")
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+
+		if got := len(fake.snapshotAttempts()); got != 1 {
+			t.Fatalf("initial attempts = %d, want 1", got)
+		}
+		assertForwarding(t, fake, "s1", false)
+
+		fake.mu.Lock()
+		fake.startErr = nil
+		fake.mu.Unlock()
+
+		time.Sleep(100 * time.Millisecond)
+		stream.events <- rex.ClientUpserted{Client: appClient("c-laptop", "Laptop")}
+		stream.events <- rex.ClientUpserted{Client: rex.ClientInfo{
+			ClientID: "c-probe",
+			Info:     rex.ClientMeta{Kind: "cli", Label: "probe-1"},
+		}}
+		synctest.Wait()
+
+		if got := len(fake.snapshotAttempts()); got != 1 {
+			t.Fatalf("unchanged client upserts cut cooldown short: attempts = %d, want 1", got)
+		}
+		assertForwarding(t, fake, "s1", false)
+
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s1", BlockID: "b1", Owner: "c-laptop"}
+		synctest.Wait()
+
+		if got := len(fake.snapshotAttempts()); got != 2 {
+			t.Fatalf("ownership event did not cut cooldown short: attempts = %d, want 2", got)
+		}
+		assertForwarding(t, fake, "s1", true)
+	})
 }
