@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/follow"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
@@ -22,7 +23,7 @@ const (
 	probeTimeout          = 5 * time.Second
 	listTimeout           = 15 * time.Second // rex waits up to 10s for an unreachable home, then prints its last known list
 	maxConcurrentProbes   = 8
-	configPollInterval    = time.Second // an edit applies once two polls in a row see the same files
+	policySettleDelay     = 150 * time.Millisecond // coalesces non-atomic truncate+write saves after a file event
 	pendingRescanInterval = 10 * time.Second
 	steadyRescanInterval  = 60 * time.Second
 
@@ -47,15 +48,16 @@ type LocalClient interface {
 
 // Env supplies external capabilities to Run.
 type Env struct {
-	Local      LocalClient
-	NewClient  func(endpoint rex.Host) (HostClient, error)
-	SocketStat func(path string) bool // nil defaults to os.Stat(path) == nil
+	Local       LocalClient
+	NewClient   func(endpoint rex.Host) (HostClient, error)
+	SocketStat  func(path fspath.Path) bool // nil defaults to os.Stat(path) == nil
+	WatchPolicy PolicyWatchFunc             // nil defaults to fsnotify directory watching
 }
 
 // Config configures the outer host supervisor.
 type Config struct {
 	Device        rex.Device
-	AgentSocket   string
+	AgentSocket   fspath.Path
 	PolicySources []policy.Source
 	ReloadSignals <-chan os.Signal
 	Logger        *slog.Logger
@@ -88,14 +90,14 @@ type verifiedTarget struct {
 // localIdentity recognizes this machine's own server. It is immutable once built.
 type localIdentity struct {
 	hostID        rex.HostID
-	selfUnixPaths map[string]struct{}
+	selfUnixPaths map[fspath.Path]struct{}
 	selfEndpoints map[string]struct{}
 }
 
 func newLocalIdentity(status rex.ServerStatus) localIdentity {
 	l := localIdentity{
 		hostID:        status.HostID,
-		selfUnixPaths: make(map[string]struct{}),
+		selfUnixPaths: make(map[fspath.Path]struct{}),
 		selfEndpoints: make(map[string]struct{}),
 	}
 	if status.Tailscale != nil {
@@ -151,24 +153,29 @@ func Run(ctx context.Context, env Env, cfg Config) error {
 
 	socketStat := env.SocketStat
 	if socketStat == nil {
-		socketStat = func(p string) bool {
-			_, statErr := os.Stat(p)
+		socketStat = func(p fspath.Path) bool {
+			_, statErr := os.Stat(p.String())
 			return statErr == nil
 		}
 	}
+	watchPolicy := env.WatchPolicy
+	if watchPolicy == nil {
+		watchPolicy = watchPolicyFiles
+	}
 
 	sup := &supervisor{
-		env:        env,
-		socketStat: socketStat,
-		cfg:        cfg,
-		logger:     cfg.Logger.With("device", string(cfg.Device)),
-		pol:        pol,
-		polFP:      fp,
-		seenFP:     fp,
-		running:    make(map[rex.Host]*activeWorker),
-		scanCh:     make(chan scanResult),
-		wakeCh:     make(chan struct{}, 1),
-		evictCh:    make(chan eviction, 8),
+		env:         env,
+		socketStat:  socketStat,
+		watchPolicy: watchPolicy,
+		cfg:         cfg,
+		logger:      cfg.Logger.With("device", string(cfg.Device)),
+		pol:         pol,
+		polFP:       fp,
+		running:     make(map[rex.Host]*activeWorker),
+		scanCh:      make(chan scanResult),
+		wakeCh:      make(chan struct{}, 1),
+		policyCh:    make(chan struct{}, 1),
+		evictCh:     make(chan eviction, 8),
 	}
 	sup.publishGuard()
 
@@ -180,17 +187,17 @@ func Run(ctx context.Context, env Env, cfg Config) error {
 	return nil
 }
 
-// supervisor's fields belong to the goroutine in run, except env, socketStat, cfg,
-// logger, guard and the channels, which any goroutine may use.
+// supervisor's fields belong to the goroutine in run, except env, socketStat,
+// watchPolicy, cfg, logger, guard and the channels, which any goroutine may use.
 type supervisor struct {
-	env        Env
-	socketStat func(string) bool
-	cfg        Config
-	logger     *slog.Logger
+	env         Env
+	socketStat  func(fspath.Path) bool
+	watchPolicy PolicyWatchFunc
+	cfg         Config
+	logger      *slog.Logger
 
 	pol         policy.Policy
 	polFP       policy.Fingerprint // files that pol came from
-	seenFP      policy.Fingerprint // files at the last poll
 	lastLoadErr string
 	local       localIdentity
 	guard       atomic.Pointer[guardSnapshot]
@@ -199,12 +206,13 @@ type supervisor struct {
 	homeTarget rex.Host
 	homeCancel context.CancelFunc
 
-	scan    *scan // nil when no scan is in flight
-	rescan  *time.Timer
-	scanCh  chan scanResult
-	wakeCh  chan struct{} // capacity 1: one pending wake covers any number of changes
-	evictCh chan eviction
-	wg      sync.WaitGroup
+	scan     *scan // nil when no scan is in flight
+	rescan   *time.Timer
+	scanCh   chan scanResult
+	wakeCh   chan struct{} // capacity 1: one pending wake covers any number of changes
+	policyCh chan struct{} // capacity 1: coalesces bursts of file watcher notifications
+	evictCh  chan eviction
+	wg       sync.WaitGroup
 }
 
 func (s *supervisor) publishGuard() {
@@ -230,11 +238,13 @@ func (s *supervisor) run(ctx context.Context) {
 	s.wg.Go(func() {
 		s.watchHostEvents(runCtx, s.env.Local, true)
 	})
+	s.startPolicyWatcher(runCtx)
 
 	s.rescan = time.NewTimer(steadyRescanInterval)
 	defer s.rescan.Stop()
-	configTicker := time.NewTicker(configPollInterval)
-	defer configTicker.Stop()
+	policySettle := time.NewTimer(policySettleDelay)
+	policySettle.Stop()
+	defer policySettle.Stop()
 
 	s.startScan(runCtx)
 	for {
@@ -242,10 +252,13 @@ func (s *supervisor) run(ctx context.Context) {
 		case <-runCtx.Done():
 			return
 		case <-s.cfg.ReloadSignals:
+			policySettle.Stop()
 			s.logger.Info("received reload signal; reloading policy")
 			s.reloadPolicy(runCtx)
-		case <-configTicker.C:
-			if s.policyFilesSettled() {
+		case <-s.policyCh:
+			policySettle.Reset(policySettleDelay)
+		case <-policySettle.C:
+			if s.policyFilesChanged() {
 				s.reloadPolicy(runCtx)
 			}
 		case <-s.wakeCh:
@@ -260,18 +273,35 @@ func (s *supervisor) run(ctx context.Context) {
 	}
 }
 
-// policyFilesSettled reports whether the policy files differ from the loaded ones and
-// have stayed the same for two polls. A file caught halfway through being saved can be
-// a valid policy that lacks its deny rules.
-func (s *supervisor) policyFilesSettled() bool {
+func (s *supervisor) startPolicyWatcher(ctx context.Context) {
+	paths := make([]fspath.Path, 0, len(s.cfg.PolicySources))
+	for _, src := range s.cfg.PolicySources {
+		if !src.Path.IsZero() {
+			paths = append(paths, src.Path)
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	s.wg.Go(func() {
+		_ = s.watchPolicy(ctx, paths, s.logger, s.notifyPolicyEvent) //nolint:errcheck // watcher logs any init failure and SIGHUP stays active
+	})
+}
+
+func (s *supervisor) notifyPolicyEvent() {
+	select {
+	case s.policyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *supervisor) policyFilesChanged() bool {
 	fp, err := policy.Stat(s.cfg.PolicySources)
 	if err != nil {
 		s.logLoadError("failed to stat policy files; keeping current policy", err)
 		return false
 	}
-	settled := fp.Equal(s.seenFP)
-	s.seenFP = fp
-	return settled && !fp.Equal(s.polFP)
+	return !fp.Equal(s.polFP)
 }
 
 // reloadPolicy stops forwards that the new policy denies before anything else, so a
@@ -291,7 +321,7 @@ func (s *supervisor) reloadPolicy(ctx context.Context) {
 	s.startScan(ctx)
 }
 
-// logLoadError reports each distinct failure once, not on every poll.
+// logLoadError reports each distinct failure once, not on repeated events.
 func (s *supervisor) logLoadError(msg string, err error) {
 	if err.Error() == s.lastLoadErr {
 		return

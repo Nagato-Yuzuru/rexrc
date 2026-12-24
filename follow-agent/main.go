@@ -11,13 +11,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/follow"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/supervisor"
@@ -32,22 +32,26 @@ var (
 )
 
 type cliOptions struct {
-	agentSocket string
+	agentSocket fspath.Path
 	device      rex.Device
-	rexBinary   string
-	configs     []string
+	rexBinary   fspath.Path
+	configs     []fspath.Path
 }
 
-type stringListFlag []string
+type pathListFlag []fspath.Path
 
-func (s *stringListFlag) String() string {
-	return strings.Join(*s, ",")
+func (p *pathListFlag) String() string {
+	parts := make([]string, 0, len(*p))
+	for _, item := range *p {
+		parts = append(parts, item.String())
+	}
+	return strings.Join(parts, ",")
 }
 
-func (s *stringListFlag) Set(value string) error {
-	trimmed := strings.TrimSpace(value)
-	if trimmed != "" && !slices.Contains(*s, trimmed) {
-		*s = append(*s, trimmed)
+func (p *pathListFlag) Set(value string) error {
+	parsed, ok := fspath.Parse(value)
+	if ok && !slices.Contains(*p, parsed) {
+		*p = append(*p, parsed)
 	}
 	return nil
 }
@@ -56,27 +60,33 @@ func parseFlags(args []string, errOut io.Writer) (cliOptions, error) {
 	fs := flag.NewFlagSet("follow-agent", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 
-	var opts cliOptions
+	var agentRaw string
 	var device string
-	var configs stringListFlag
+	var rexRaw string
+	var configs pathListFlag
 
-	fs.StringVar(&opts.agentSocket, "agent", "", "local SSH agent Unix socket path to forward (required)")
+	fs.StringVar(&agentRaw, "agent", "", "local SSH agent Unix socket path to forward (required)")
 	fs.Var(&configs, "config", "TOML policy file path (repeatable; defaults to follow-agent.toml + follow-agent.local.toml in Rex config dir)")
 	fs.StringVar(&device, "device", "", "Rex app device label (defaults to macOS ComputerName)")
-	fs.StringVar(&opts.rexBinary, "rex", "", "path to rex CLI executable")
+	fs.StringVar(&rexRaw, "rex", "", "path to rex CLI executable")
 
 	if err := fs.Parse(args); err != nil {
 		return cliOptions{}, err
 	}
-	if strings.TrimSpace(opts.agentSocket) == "" {
+	agentSocket, ok := fspath.Parse(agentRaw)
+	if !ok {
 		return cliOptions{}, errMissingAgent
 	}
-	opts.device = rex.Device(strings.TrimSpace(device))
-	opts.configs = configs
-	return opts, nil
+	rexBinary, _ := fspath.Parse(rexRaw)
+	return cliOptions{
+		agentSocket: agentSocket,
+		device:      rex.Device(strings.TrimSpace(device)),
+		rexBinary:   rexBinary,
+		configs:     configs,
+	}, nil
 }
 
-func resolvePolicySources(explicit []string) ([]policy.Source, error) {
+func resolvePolicySources(explicit []fspath.Path) ([]policy.Source, error) {
 	if len(explicit) > 0 {
 		sources := make([]policy.Source, 0, len(explicit))
 		for _, p := range explicit {
@@ -90,20 +100,24 @@ func resolvePolicySources(explicit []string) ([]policy.Source, error) {
 		return nil, err
 	}
 	return []policy.Source{
-		{Path: filepath.Join(configDir, "follow-agent.toml"), Optional: true},
-		{Path: filepath.Join(configDir, "follow-agent.local.toml"), Optional: true},
+		{Path: configDir.Join("follow-agent.toml"), Optional: true},
+		{Path: configDir.Join("follow-agent.local.toml"), Optional: true},
 	}, nil
 }
 
-func rexConfigDir() (string, error) {
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "rex"), nil
+func rexConfigDir() (fspath.Path, error) {
+	if xdg, ok := fspath.Parse(os.Getenv("XDG_CONFIG_HOME")); ok {
+		return xdg.Join("rex"), nil
 	}
 	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return "", fmt.Errorf("resolving home directory: %w: %v", errResolveConfigDir, err)
+	if err != nil {
+		return fspath.Path{}, fmt.Errorf("resolving home directory: %w: %v", errResolveConfigDir, err)
 	}
-	return filepath.Join(home, ".config", "rex"), nil
+	homeDir, ok := fspath.Parse(home)
+	if !ok {
+		return fspath.Path{}, fmt.Errorf("empty home directory: %w", errResolveConfigDir)
+	}
+	return homeDir.Join(".config", "rex"), nil
 }
 
 func detectComputerName(ctx context.Context) (rex.Device, error) {
@@ -131,7 +145,7 @@ func (c followClient) OpenEvents(ctx context.Context) (follow.EventReader, error
 	return c.Client.OpenEvents(ctx)
 }
 
-func (c followClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket string) (follow.ForwardProc, error) {
+func (c followClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket fspath.Path) (follow.ForwardProc, error) {
 	return c.Client.StartForward(ctx, session, agentSocket)
 }
 
@@ -153,7 +167,7 @@ func run(ctx context.Context, args []string, reloadSignals <-chan os.Signal, log
 	}
 
 	var clientOpts []rex.Option
-	if opts.rexBinary != "" {
+	if !opts.rexBinary.IsZero() {
 		clientOpts = append(clientOpts, rex.WithBinary(opts.rexBinary))
 	}
 
@@ -164,7 +178,7 @@ func run(ctx context.Context, args []string, reloadSignals <-chan os.Signal, log
 
 	sourcePaths := make([]string, 0, len(sources))
 	for _, src := range sources {
-		sourcePaths = append(sourcePaths, src.Path)
+		sourcePaths = append(sourcePaths, src.Path.String())
 	}
 	logger.Info("starting follow-agent",
 		"device", string(opts.device),

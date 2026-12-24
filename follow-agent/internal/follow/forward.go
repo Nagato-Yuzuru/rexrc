@@ -7,13 +7,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
 const orphanCleanupTimeout = 5 * time.Second
 
 type forwardStarter interface {
-	StartForward(ctx context.Context, session rex.SessionID, agentSocket string) (ForwardProc, error)
+	StartForward(ctx context.Context, session rex.SessionID, agentSocket fspath.Path) (ForwardProc, error)
 	CloseOrphanedForwards(ctx context.Context, session rex.SessionID) error
 }
 
@@ -75,14 +76,14 @@ func (cooldownElapsed) isForwardSignal() {}
 // goroutine that calls ensure and release.
 type forwarder struct {
 	starter     forwardStarter
-	agentSocket string
+	agentSocket fspath.Path
 	logger      *slog.Logger
 	states      map[rex.SessionID]forwardState
 	signals     chan forwardSignal
 	wg          sync.WaitGroup
 }
 
-func newForwarder(starter forwardStarter, agentSocket string, logger *slog.Logger) *forwarder {
+func newForwarder(starter forwardStarter, agentSocket fspath.Path, logger *slog.Logger) *forwarder {
 	return &forwarder{
 		starter:     starter,
 		agentSocket: agentSocket,

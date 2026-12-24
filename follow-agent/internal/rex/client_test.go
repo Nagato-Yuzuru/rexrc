@@ -9,16 +9,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
-func writeFakeRex(t *testing.T, scriptBody string) string {
+func writeFakeRex(t *testing.T, scriptBody string) fspath.Path {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "fake-rex")
+	path := fspath.MustParse(t.TempDir()).Join("fake-rex")
 	content := "#!/bin/sh\nset -eu\n" +
 		`[ "$1" = "--autostart=false" ] || { echo "missing --autostart=false: $*" >&2; exit 2; }` + "\nshift\n" +
 		scriptBody + "\n"
-	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+	if err := os.WriteFile(path.String(), []byte(content), 0o755); err != nil {
 		t.Fatalf("writing fake rex: %v", err)
 	}
 	return path
@@ -198,7 +199,7 @@ done
 
 	fwdCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	fwd, err := client.StartForward(fwdCtx, "session:1", "/tmp/test.sock")
+	fwd, err := client.StartForward(fwdCtx, "session:1", fspath.MustParse("/tmp/test.sock"))
 	if err != nil {
 		t.Fatalf("StartForward: %v", err)
 	}
@@ -278,7 +279,7 @@ done
 
 	fwdCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	fwd, err := client.StartForward(fwdCtx, "session:1", "/tmp/test.sock")
+	fwd, err := client.StartForward(fwdCtx, "session:1", fspath.MustParse("/tmp/test.sock"))
 	if err != nil {
 		t.Fatalf("StartForward: %v", err)
 	}

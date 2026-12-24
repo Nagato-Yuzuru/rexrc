@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
@@ -31,7 +32,7 @@ type sessionReader interface {
 type Config struct {
 	Host        rex.Host
 	Device      rex.Device
-	AgentSocket string
+	AgentSocket fspath.Path
 	Logger      *slog.Logger
 }
 

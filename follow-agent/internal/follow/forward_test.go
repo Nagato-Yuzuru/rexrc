@@ -6,6 +6,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 )
 
 // runOwnerLoop plays the forwarder owner's event loop for d, on the caller's goroutine.
@@ -27,7 +29,7 @@ func failedOnce(t *testing.T) (*forwarder, *fakeHostClient) {
 	t.Helper()
 	fake := newFakeHostClient()
 	fake.startErr = errors.New("host busy")
-	fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
+	fwd := newForwarder(fake, fspath.MustParse("/tmp/1p.sock"), silentLogger())
 	fwd.ensure(t.Context(), "s1")
 	fake.startErr = nil
 	return fwd, fake
@@ -40,7 +42,7 @@ func assertStarts(t *testing.T, fake *fakeHostClient, want int) {
 		t.Fatalf("starts = %d, want %d", got, want)
 	}
 	for i, a := range attempts {
-		if a.socket != "/tmp/1p.sock" {
+		if a.socket != fspath.MustParse("/tmp/1p.sock") {
 			t.Fatalf("attempt[%d].socket = %q, want %q", i, a.socket, "/tmp/1p.sock")
 		}
 	}
@@ -125,7 +127,7 @@ func TestForwarder(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			fake := newFakeHostClient()
-			fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
+			fwd := newForwarder(fake, fspath.MustParse("/tmp/1p.sock"), silentLogger())
 			fwd.ensure(t.Context(), "s1")
 			fake.snapshotAttempts()[0].proc.exit <- nil
 			runOwnerLoop(t, fwd, 16*time.Second)
@@ -143,7 +145,7 @@ func TestForwarder(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fake := newFakeHostClient()
 			fake.startErr = errors.New("host busy")
-			fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
+			fwd := newForwarder(fake, fspath.MustParse("/tmp/1p.sock"), silentLogger())
 			fwd.ensure(t.Context(), "s1")
 			// Stop halfway between the fourth start and its retry, then cut that cooldown short.
 			runOwnerLoop(t, fwd, 7500*time.Millisecond)
@@ -169,7 +171,7 @@ func TestForwarderProcessBackoffAndHealthyReset(t *testing.T) {
 
 	synctest.Test(t, func(t *testing.T) {
 		fake := newFakeHostClient()
-		fwd := newForwarder(fake, "/tmp/1p.sock", silentLogger())
+		fwd := newForwarder(fake, fspath.MustParse("/tmp/1p.sock"), silentLogger())
 		fwd.ensure(t.Context(), "s1")
 		assertStarts(t, fake, 1)
 

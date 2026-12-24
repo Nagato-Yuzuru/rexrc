@@ -3,9 +3,9 @@ package policy_test
 import (
 	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
@@ -32,8 +32,12 @@ func TestUnixSocketPath(t *testing.T) {
 
 	for _, tc := range tests {
 		gotPath, gotOK := policy.UnixSocketPath(tc.raw)
-		if gotPath != tc.wantPath || gotOK != tc.wantOK {
-			t.Fatalf("UnixSocketPath(%q) = (%q, %v), want (%q, %v)", tc.raw, gotPath, gotOK, tc.wantPath, tc.wantOK)
+		var want fspath.Path
+		if tc.wantOK {
+			want = fspath.MustParse(tc.wantPath)
+		}
+		if gotPath != want || gotOK != tc.wantOK {
+			t.Fatalf("UnixSocketPath(%q) = (%q, %v), want (%q, %v)", tc.raw, gotPath, gotOK, want, tc.wantOK)
 		}
 	}
 }
@@ -249,16 +253,16 @@ allow = [
 func TestLoadMergesMultipleFilesAndFingerprintsChanges(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	sharedPath := filepath.Join(dir, "follow-agent.toml")
-	localPath := filepath.Join(dir, "follow-agent.local.toml")
+	dir := fspath.MustParse(t.TempDir())
+	sharedPath := dir.Join("follow-agent.toml")
+	localPath := dir.Join("follow-agent.local.toml")
 
 	sharedTOML := `
 [[allow]]
 endpoint = "*.tail43b480.ts.net"
 account = "yuzuru"
 `
-	if err := os.WriteFile(sharedPath, []byte(sharedTOML), 0o600); err != nil {
+	if err := os.WriteFile(sharedPath.String(), []byte(sharedTOML), 0o600); err != nil {
 		t.Fatalf("writing shared config: %v", err)
 	}
 
@@ -295,7 +299,7 @@ account = "yuzuru"
 [[deny]]
 host_id = "h1"
 `
-	if err := os.WriteFile(localPath, []byte(localTOML), 0o600); err != nil {
+	if err := os.WriteFile(localPath.String(), []byte(localTOML), 0o600); err != nil {
 		t.Fatalf("writing local config: %v", err)
 	}
 
@@ -319,7 +323,7 @@ host_id = "h1"
 	}
 
 	// Explicit (non-optional) missing source must fail with ErrInvalidConfig.
-	missingRequired := []policy.Source{{Path: filepath.Join(dir, "missing.toml"), Optional: false}}
+	missingRequired := []policy.Source{{Path: dir.Join("missing.toml"), Optional: false}}
 	if _, _, err := policy.Load(missingRequired, "Laptop"); !errors.Is(err, policy.ErrInvalidConfig) {
 		t.Fatalf("Load(missing required) error = %v, want ErrInvalidConfig", err)
 	}

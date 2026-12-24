@@ -10,12 +10,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 )
 
 const (
@@ -38,7 +39,7 @@ var (
 
 // Client drives one target Rex server through the `rex` CLI.
 type Client struct {
-	bin              string
+	bin              fspath.Path
 	host             Host
 	forwardStopDelay time.Duration
 }
@@ -47,7 +48,7 @@ type Client struct {
 type Option func(*Client)
 
 // WithBinary overrides the path to the `rex` CLI executable.
-func WithBinary(path string) Option {
+func WithBinary(path fspath.Path) Option {
 	return func(c *Client) {
 		c.bin = path
 	}
@@ -73,7 +74,7 @@ func NewClient(host Host, opts ...Option) (*Client, error) {
 	for _, opt := range opts {
 		opt(c)
 	}
-	if c.bin != "" {
+	if !c.bin.IsZero() {
 		return c, nil
 	}
 	bin, err := resolveBinary()
@@ -84,33 +85,37 @@ func NewClient(host Host, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-func resolveBinary() (string, error) {
+func resolveBinary() (fspath.Path, error) {
 	if p, err := exec.LookPath("rex"); err == nil {
-		return p, nil
+		if parsed, ok := fspath.Parse(p); ok {
+			return parsed, nil
+		}
 	}
-	var candidates []string
-	if dir := os.Getenv("REX_BIN_DIR"); dir != "" {
-		candidates = append(candidates, filepath.Join(dir, "rex"))
+	var candidates []fspath.Path
+	if dir, ok := fspath.Parse(os.Getenv("REX_BIN_DIR")); ok {
+		candidates = append(candidates, dir.Join("rex"))
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		// LaunchAgents run with a minimal PATH, so check Rex for Mac's bundled
-		// CLI and standard user install paths explicitly.
-		candidates = append(candidates,
-			filepath.Join(home, "Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
-			filepath.Join(home, ".local", "bin", "rex"),
-		)
+	if home, err := os.UserHomeDir(); err == nil {
+		if homeDir, ok := fspath.Parse(home); ok {
+			// LaunchAgents run with a minimal PATH, so check Rex for Mac's bundled
+			// CLI and standard user install paths explicitly.
+			candidates = append(candidates,
+				homeDir.Join("Library", "Application Support", "com.superlogical.rex", "RexServer", "Versions", "Current", "Rex Server.app", "Contents", "MacOS", "rex"),
+				homeDir.Join(".local", "bin", "rex"),
+			)
+		}
 	}
 	candidates = append(candidates,
-		"/Applications/Rex.app/Contents/SharedSupport/bin/rex",
-		"/opt/homebrew/bin/rex",
-		"/usr/local/bin/rex",
+		fspath.MustParse("/Applications/Rex.app/Contents/SharedSupport/bin/rex"),
+		fspath.MustParse("/opt/homebrew/bin/rex"),
+		fspath.MustParse("/usr/local/bin/rex"),
 	)
 	for _, candidate := range candidates {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		if info, err := os.Stat(candidate.String()); err == nil && !info.IsDir() {
 			return candidate, nil
 		}
 	}
-	return "", ErrBinaryNotFound
+	return fspath.Path{}, ErrBinaryNotFound
 }
 
 // ListClients calls `client.list` on the target server.
@@ -337,8 +342,8 @@ type Forward struct {
 
 // StartForward launches `rex -S <host> forward ssh-agent -s <session> --agent <socket>`.
 // Cancelling ctx sends SIGINT so the remote session cleanly falls back to its local SSH agent.
-func (c *Client) StartForward(ctx context.Context, sessionID SessionID, agentSocket string) (*Forward, error) {
-	cmd := c.command(ctx, c.forwardStopDelay, "forward", "ssh-agent", "-s", string(sessionID), "--agent", agentSocket)
+func (c *Client) StartForward(ctx context.Context, sessionID SessionID, agentSocket fspath.Path) (*Forward, error) {
+	cmd := c.command(ctx, c.forwardStopDelay, "forward", "ssh-agent", "-s", string(sessionID), "--agent", agentSocket.String())
 	stderr := &tailBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
@@ -381,7 +386,7 @@ func (c *Client) command(ctx context.Context, waitDelay time.Duration, args ...s
 		argv = append(argv, "-S", string(c.host))
 	}
 	argv = append(argv, args...)
-	cmd := exec.CommandContext(ctx, c.bin, argv...)
+	cmd := exec.CommandContext(ctx, c.bin.String(), argv...)
 	if c.host == "" {
 		// REX_SERVER would redirect commands meant for this machine's own server.
 		cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {

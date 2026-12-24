@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
@@ -54,13 +55,6 @@ func (h *harness) addRemote(ep rex.Host, id rex.HostID) *fakeRemote {
 	return r
 }
 
-func writePolicy(t *testing.T, path, text string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-		t.Fatalf("writing %s: %v", path, err)
-	}
-}
-
 func requireForwarding(t *testing.T, r *fakeRemote, want bool, when string) {
 	t.Helper()
 	synctest.Wait()
@@ -83,8 +77,8 @@ func TestDenyAppliesToServerReachedAfterReconnect(t *testing.T) {
 		time.Sleep(3 * time.Second)
 		requireForwarding(t, box, true, "after reconnecting to another allowed server")
 
-		writePolicy(t, h.localPath, "[[deny]]\nhost_id = \"host-b\"\n")
-		time.Sleep(3 * time.Second)
+		h.writePolicy(t, h.localPath, "[[deny]]\nhost_id = \"host-b\"\n")
+		time.Sleep(300 * time.Millisecond)
 		requireForwarding(t, box, false, "after denying the new server")
 	})
 }
@@ -118,8 +112,8 @@ func TestDenyAppliesWhileHostListFails(t *testing.T) {
 		requireForwarding(t, box, true, "start")
 
 		h.local.setListErr(errors.New("conflict"))
-		writePolicy(t, h.localPath, "[[deny]]\nendpoint = \"box.ts.net\"\n")
-		time.Sleep(3 * time.Second)
+		h.writePolicy(t, h.localPath, "[[deny]]\nendpoint = \"box.ts.net\"\n")
+		time.Sleep(300 * time.Millisecond)
 		requireForwarding(t, box, false, "after deny with an unreadable host list")
 	})
 }
@@ -129,18 +123,20 @@ func TestHalfSavedPolicyIsNotLoaded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, allowTailnet)
 		deny := "[[deny]]\nendpoint = \"box.ts.net\"\n"
-		writePolicy(t, h.localPath, deny)
+		if err := os.WriteFile(h.localPath.String(), []byte(deny), 0o600); err != nil {
+			t.Fatalf("writing initial local policy: %v", err)
+		}
 		box := h.addRemote("box.ts.net", "host-a")
 		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 		h.start(t)
 		requireForwarding(t, box, false, "start")
 
-		// Truncated for long enough that exactly one poll sees it.
-		time.Sleep(500 * time.Millisecond)
-		writePolicy(t, h.localPath, "")
+		// Non-atomic save truncates first, then writes final bytes within the settle window.
+		h.writePolicy(t, h.localPath, "")
+		time.Sleep(80 * time.Millisecond)
+		requireForwarding(t, box, false, "mid-save before settle timer elapses")
+		h.writePolicy(t, h.localPath, deny+"# edited\n")
 		time.Sleep(time.Second)
-		writePolicy(t, h.localPath, deny+"# edited\n")
-		time.Sleep(10 * time.Second)
 		requireForwarding(t, box, false, "after the save finished")
 		if got := box.startCount(); got != 0 {
 			t.Fatalf("started %d forwards to a denied host", got)
@@ -154,7 +150,7 @@ func TestFailsOverWhenFollowedEndpointDies(t *testing.T) {
 		h := newHarness(t, allowTailnet+"[[allow]]\nendpoint = \"/tmp/lab.sock\"\n")
 		sock := h.addRemote("unix:///tmp/lab.sock", "host-lab")
 		tail := h.addRemote("lab.ts.net", "host-lab")
-		h.sockets["/tmp/lab.sock"] = true // a dead ssh tunnel leaves its socket file behind
+		h.sockets[fspath.MustParse("/tmp/lab.sock")] = true // a dead ssh tunnel leaves its socket file behind
 		h.local.setHosts(rex.SavedHost{Label: "lab", Endpoints: []string{"unix:///tmp/lab.sock", "lab.ts.net"}})
 		h.start(t)
 		requireForwarding(t, sock, true, "start")

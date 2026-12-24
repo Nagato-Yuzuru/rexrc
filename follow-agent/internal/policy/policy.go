@@ -14,6 +14,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
@@ -23,12 +24,12 @@ var ErrInvalidConfig = errors.New("invalid policy config")
 
 // Source names one TOML policy file to load.
 type Source struct {
-	Path     string
+	Path     fspath.Path
 	Optional bool // missing optional files contribute no rules
 }
 
 type fileStamp struct {
-	path        string
+	path        fspath.Path
 	exists      bool
 	size        int64
 	modTimeNano int64
@@ -58,7 +59,10 @@ func Stat(sources []Source) (Fingerprint, error) {
 }
 
 func statSource(src Source) (fileStamp, error) {
-	info, err := os.Stat(src.Path)
+	if src.Path.IsZero() {
+		return fileStamp{}, fmt.Errorf("empty policy source path: %w", ErrInvalidConfig)
+	}
+	info, err := os.Stat(src.Path.String())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && src.Optional {
 			return fileStamp{path: src.Path, exists: false}, nil
@@ -148,7 +152,7 @@ func Load(sources []Source, device rex.Device) (Policy, Fingerprint, error) {
 		if !stamp.exists {
 			continue
 		}
-		data, err := os.ReadFile(src.Path)
+		data, err := os.ReadFile(src.Path.String())
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) && src.Optional {
 				stamps[len(stamps)-1] = fileStamp{path: src.Path, exists: false}
@@ -337,7 +341,7 @@ type unixEndpointMatcher struct {
 
 func (m unixEndpointMatcher) matchAll(raw string) bool {
 	sockPath, ok := UnixSocketPath(raw)
-	return ok && globMatch(m.pattern, sockPath)
+	return ok && globMatch(m.pattern, sockPath.ToSlash())
 }
 
 func (m unixEndpointMatcher) matchAny(raw string) bool { return m.matchAll(raw) }
@@ -432,10 +436,11 @@ func HasPort(endpoint string) bool {
 
 func parseEndpointMatcher(pattern string) (endpointMatcher, error) {
 	if sockPattern, ok := UnixSocketPath(pattern); ok {
-		if err := validateGlob(sockPattern); err != nil {
+		slashPattern := sockPattern.ToSlash()
+		if err := validateGlob(slashPattern); err != nil {
 			return nil, fmt.Errorf("invalid unix endpoint pattern %q: %w: %v", pattern, ErrInvalidConfig, err)
 		}
-		return unixEndpointMatcher{pattern: sockPattern}, nil
+		return unixEndpointMatcher{pattern: slashPattern}, nil
 	}
 	spec, ok := parseNetSpec(pattern, true)
 	if !ok {
@@ -458,32 +463,32 @@ func validateGlob(pattern string) error {
 
 // UnixSocketPath extracts and cleans the filesystem socket path when raw is a
 // Unix socket endpoint (`unix:///path`, `unix:/path`, `/path`, or `./path`).
-func UnixSocketPath(raw string) (string, bool) {
+func UnixSocketPath(raw string) (fspath.Path, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return fspath.Path{}, false
 	}
 	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") {
-		return path.Clean(s), true
+		return fspath.ParseSlash(s)
 	}
 	if len(s) < len("unix:") || !strings.EqualFold(s[:len("unix:")], "unix:") {
-		return "", false
+		return fspath.Path{}, false
 	}
 	rest := s[len("unix:"):]
 	switch {
 	case strings.HasPrefix(rest, "///"):
 		rest = rest[2:]
 	case strings.HasPrefix(rest, "//"):
-		return "", false
+		return fspath.Path{}, false
 	case strings.HasPrefix(rest, "/"):
 	default:
-		return "", false
+		return fspath.Path{}, false
 	}
 	unescaped, err := url.PathUnescape(rest)
 	if err != nil || unescaped == "" {
-		return "", false
+		return fspath.Path{}, false
 	}
-	return path.Clean(unescaped), true
+	return fspath.ParseSlash(unescaped)
 }
 
 type netSpec struct {

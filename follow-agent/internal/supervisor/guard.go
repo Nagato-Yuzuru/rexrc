@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/follow"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
@@ -52,7 +53,7 @@ func (g *guardedClient) OpenEvents(ctx context.Context) (follow.EventReader, err
 	return g.HostClient.OpenEvents(ctx)
 }
 
-func (g *guardedClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket string) (follow.ForwardProc, error) {
+func (g *guardedClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket fspath.Path) (follow.ForwardProc, error) {
 	if err := g.verify(ctx); err != nil {
 		return nil, err
 	}

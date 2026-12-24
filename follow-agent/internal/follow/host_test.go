@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
@@ -61,7 +62,7 @@ func (s *fakeStream) Close() error {
 
 type forwardAttempt struct {
 	session rex.SessionID
-	socket  string
+	socket  fspath.Path
 	at      time.Time
 	proc    *fakeForward
 }
@@ -183,7 +184,7 @@ func (f *fakeHostClient) ViewSession(_ context.Context, id rex.SessionID) (rex.S
 	return view, nil
 }
 
-func (f *fakeHostClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket string) (ForwardProc, error) {
+func (f *fakeHostClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket fspath.Path) (ForwardProc, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -291,7 +292,7 @@ func startTestHost(t *testing.T, fake *fakeHostClient) (context.CancelFunc, <-ch
 		Host(ctx, fake, Config{
 			Host:        "mac-mini",
 			Device:      "Laptop",
-			AgentSocket: "/tmp/1p.sock",
+			AgentSocket: fspath.MustParse("/tmp/1p.sock"),
 			Logger:      silentLogger(),
 		})
 	}()
@@ -366,7 +367,7 @@ func TestHostFollowsSessionUse(t *testing.T) {
 			t.Fatalf("initial attempts = %d, want 2", len(attempts))
 		}
 		for _, a := range attempts {
-			if a.socket != "/tmp/1p.sock" {
+			if a.socket != fspath.MustParse("/tmp/1p.sock") {
 				t.Fatalf("attempt socket = %q, want %q", a.socket, "/tmp/1p.sock")
 			}
 		}

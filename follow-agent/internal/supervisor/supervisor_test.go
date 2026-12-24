@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/follow"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/supervisor"
@@ -171,7 +171,7 @@ func (r *fakeRemote) ViewSession(_ context.Context, id rex.SessionID) (rex.Sessi
 	return r.views[id], nil
 }
 
-func (r *fakeRemote) StartForward(ctx context.Context, session rex.SessionID, _ string) (follow.ForwardProc, error) {
+func (r *fakeRemote) StartForward(ctx context.Context, session rex.SessionID, _ fspath.Path) (follow.ForwardProc, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.forwardStarts++
@@ -268,31 +268,44 @@ func (l *fakeLocal) setHosts(entries ...rex.SavedHost) {
 }
 
 type harness struct {
-	local      *fakeLocal
-	remotesMu  sync.Mutex
-	remotes    map[rex.Host]*fakeRemote
-	socketsMu  sync.Mutex
-	sockets    map[string]bool
-	reloadCh   chan os.Signal
-	sharedPath string
-	localPath  string
+	local        *fakeLocal
+	remotesMu    sync.Mutex
+	remotes      map[rex.Host]*fakeRemote
+	socketsMu    sync.Mutex
+	sockets      map[fspath.Path]bool
+	reloadCh     chan os.Signal
+	policyEvents chan struct{}
+	sharedPath   fspath.Path
+	localPath    fspath.Path
 }
 
 func newHarness(t *testing.T, sharedTOML string) *harness {
 	t.Helper()
-	dir := t.TempDir()
-	sharedPath := filepath.Join(dir, "follow-agent.toml")
-	localPath := filepath.Join(dir, "follow-agent.local.toml")
-	if err := os.WriteFile(sharedPath, []byte(sharedTOML), 0o600); err != nil {
+	dir := fspath.MustParse(t.TempDir())
+	sharedPath := dir.Join("follow-agent.toml")
+	localPath := dir.Join("follow-agent.local.toml")
+	if err := os.WriteFile(sharedPath.String(), []byte(sharedTOML), 0o600); err != nil {
 		t.Fatalf("writing shared policy: %v", err)
 	}
 	return &harness{
-		local:      newFakeLocal("host-self", "self-rex.tail43b480.ts.net"),
-		remotes:    make(map[rex.Host]*fakeRemote),
-		sockets:    make(map[string]bool),
-		reloadCh:   make(chan os.Signal, 2),
-		sharedPath: sharedPath,
-		localPath:  localPath,
+		local:        newFakeLocal("host-self", "self-rex.tail43b480.ts.net"),
+		remotes:      make(map[rex.Host]*fakeRemote),
+		sockets:      make(map[fspath.Path]bool),
+		reloadCh:     make(chan os.Signal, 2),
+		policyEvents: make(chan struct{}, 8),
+		sharedPath:   sharedPath,
+		localPath:    localPath,
+	}
+}
+
+func (h *harness) writePolicy(t *testing.T, path fspath.Path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path.String(), []byte(text), 0o600); err != nil {
+		t.Fatalf("writing %s: %v", path, err)
+	}
+	select {
+	case h.policyEvents <- struct{}{}:
+	default:
 	}
 }
 
@@ -311,15 +324,25 @@ func (h *harness) start(t *testing.T) {
 			}
 			return r, nil
 		},
-		SocketStat: func(p string) bool {
+		SocketStat: func(p fspath.Path) bool {
 			h.socketsMu.Lock()
 			defer h.socketsMu.Unlock()
 			return h.sockets[p]
 		},
+		WatchPolicy: func(watchCtx context.Context, _ []fspath.Path, _ *slog.Logger, onChange func()) error {
+			for {
+				select {
+				case <-watchCtx.Done():
+					return nil
+				case <-h.policyEvents:
+					onChange()
+				}
+			}
+		},
 	}
 	cfg := supervisor.Config{
 		Device:      "Laptop",
-		AgentSocket: "/tmp/1p.sock",
+		AgentSocket: fspath.MustParse("/tmp/1p.sock"),
 		PolicySources: []policy.Source{
 			{Path: h.sharedPath, Optional: true},
 			{Path: h.localPath, Optional: true},
@@ -406,7 +429,7 @@ account = "yuzuru"
 
 		// Opening the ssh -L unix socket tunnel is picked up by the pending rescan timer.
 		h.socketsMu.Lock()
-		h.sockets["/tmp/linux-lab-1.sock"] = true
+		h.sockets[fspath.MustParse("/tmp/linux-lab-1.sock")] = true
 		h.socketsMu.Unlock()
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
@@ -444,7 +467,7 @@ account = "yuzuru"
 		box2 := newFakeRemote("host-box2", "yuzuru", "Laptop")
 		h.remotes["unix:///tmp/lab.sock"] = lab
 		h.remotes["box2.tail43b480.ts.net"] = box2
-		h.sockets["/tmp/lab.sock"] = true
+		h.sockets[fspath.MustParse("/tmp/lab.sock")] = true
 
 		h.local.setHosts(
 			rex.SavedHost{Label: "lab", Endpoints: []string{"unix:///tmp/lab.sock"}},
@@ -459,7 +482,7 @@ account = "yuzuru"
 		}
 
 		// Saving malformed TOML keeps the existing valid policy running.
-		if err := os.WriteFile(h.localPath, []byte("[[allow\n"), 0o600); err != nil {
+		if err := os.WriteFile(h.localPath.String(), []byte("[[allow\n"), 0o600); err != nil {
 			t.Fatalf("writing broken local policy: %v", err)
 		}
 		h.reloadCh <- syscall.SIGHUP
@@ -468,15 +491,13 @@ account = "yuzuru"
 			t.Fatal("broken hot-reload dropped active valid forward")
 		}
 
-		// Writing a valid local override allows box2; file-stat polling picks it up automatically.
-		if err := os.WriteFile(h.localPath, []byte(`
+		// Writing a valid local override emits a watcher event and reloads after the settle window.
+		h.writePolicy(t, h.localPath, `
 [[allow]]
 endpoint = "*.tail43b480.ts.net"
 account = "yuzuru"
-`), 0o600); err != nil {
-			t.Fatalf("writing valid local policy: %v", err)
-		}
-		time.Sleep(2 * time.Second)
+`)
+		time.Sleep(200 * time.Millisecond)
 		synctest.Wait()
 
 		if !box2.isForwarding("s1") {
@@ -548,7 +569,7 @@ endpoint = "*.tail43b480.ts.net"
 
 		// When the unix socket later appears, the healthy tailnet forward is kept without churn or duplicate workers.
 		h.socketsMu.Lock()
-		h.sockets["/tmp/lab.sock"] = true
+		h.sockets[fspath.MustParse("/tmp/lab.sock")] = true
 		h.socketsMu.Unlock()
 		time.Sleep(10 * time.Second)
 		synctest.Wait()
@@ -585,9 +606,8 @@ endpoint = "*.tail43b480.ts.net"
 func TestInvalidInitialPolicyFailsFast(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	badPath := filepath.Join(dir, "bad.toml")
-	if err := os.WriteFile(badPath, []byte(`[[allow]]`+"\n"+`account = "only"`), 0o600); err != nil {
+	badPath := fspath.MustParse(t.TempDir()).Join("bad.toml")
+	if err := os.WriteFile(badPath.String(), []byte(`[[allow]]`+"\n"+`account = "only"`), 0o600); err != nil {
 		t.Fatalf("writing bad policy: %v", err)
 	}
 
@@ -598,7 +618,7 @@ func TestInvalidInitialPolicyFailsFast(t *testing.T) {
 		},
 	}, supervisor.Config{
 		Device:        "Laptop",
-		AgentSocket:   "/tmp/1p.sock",
+		AgentSocket:   fspath.MustParse("/tmp/1p.sock"),
 		PolicySources: []policy.Source{{Path: badPath, Optional: false}},
 		Logger:        slog.New(slog.DiscardHandler),
 	})

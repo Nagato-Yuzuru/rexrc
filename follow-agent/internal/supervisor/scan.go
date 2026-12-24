@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
@@ -70,7 +71,7 @@ func (s *supervisor) listHosts(ctx context.Context, sc *scan) {
 // It only reads its fields, so entries can be probed concurrently.
 type prober struct {
 	env        Env
-	socketStat func(string) bool
+	socketStat func(fspath.Path) bool
 	logger     *slog.Logger
 	pol        policy.Policy
 	local      localIdentity
