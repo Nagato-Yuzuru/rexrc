@@ -11,9 +11,16 @@ shellcheck = "0.12.0"
 "vfox:jdx/vfox-lua" = "5.1.5"
 go = "1.27.5"
 golangci-lint = "2.16.0"
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.11.0"
 
 [settings]
 lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
 
 [settings.npm]
 package_manager = "aube"
+
+[tasks.vuln]
+description = "Scan follow-agent and its Go toolchain for known vulnerabilities"
+dir = "{{ config_root }}/follow-agent"
+# follow-agent runs on macOS, so a Linux runner must scan the darwin code too.
+run = "GOOS=darwin govulncheck -test ./..."
