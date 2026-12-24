@@ -71,6 +71,17 @@ api)
 			;;
 		esac
 		;;
+	client.set_label)
+		case "$stdin_body" in
+		*'{"label":"follow-agent-probe-xyz"}'*)
+			echo '{}'
+			;;
+		*)
+			echo "bad client.set_label input: $stdin_body" >&2
+			exit 1
+			;;
+		esac
+		;;
 	*)
 		echo "unknown method $method" >&2
 		exit 1
@@ -116,6 +127,10 @@ esac
 	}
 	if owner, ok := view.FocusedOwner(); !ok || owner != "client:1" {
 		t.Fatalf("FocusedOwner = (%q, %v), want (\"client:1\", true)", owner, ok)
+	}
+
+	if err := client.SendSubscriptionProbe(ctx, "follow-agent-probe-xyz"); err != nil {
+		t.Fatalf("SendSubscriptionProbe: %v", err)
 	}
 
 	stream, err := client.OpenEvents(ctx)

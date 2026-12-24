@@ -77,6 +77,11 @@ func TestParseEvent(t *testing.T) {
 			want: rex.IgnoredEvent{Type: "block_event"},
 		},
 		{
+			name: "unknown top-level event becomes IgnoredEvent",
+			line: `{"type":"server_heartbeat","payload":{"ts":1}}`,
+			want: rex.IgnoredEvent{Type: "server_heartbeat"},
+		},
+		{
 			name:    "malformed json fails with ErrInvalidEvent",
 			line:    `{"type":`,
 			wantErr: rex.ErrInvalidEvent,

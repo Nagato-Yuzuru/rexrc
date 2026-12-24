@@ -27,11 +27,31 @@ func closed(block rex.BlockID) rex.Event {
 	return rex.BlockClosed{SessionID: "s1", BlockID: block}
 }
 
+func reconcileTracked(u *usage, active map[rex.SessionID]rex.Device, ids []rex.SessionID) {
+	for _, id := range ids {
+		if dev, ok := u.userOf(id); ok {
+			active[id] = dev
+		} else {
+			delete(active, id)
+		}
+	}
+}
+
 // wantUser fails unless device is using s1. An empty device means nobody is.
 func wantUser(t *testing.T, u *usage, device rex.Device) {
 	t.Helper()
 	if got, ok := u.userOf("s1"); got != device || ok != (device != "") {
 		t.Fatalf("userOf = (%q, %v), want %q", got, ok, device)
+	}
+}
+
+// wantTrackedUser verifies both u.userOf("s1") and the session state maintained
+// solely from the SessionIDs returned by u.apply.
+func wantTrackedUser(t *testing.T, u *usage, active map[rex.SessionID]rex.Device, device rex.Device) {
+	t.Helper()
+	wantUser(t, u, device)
+	if got, ok := active["s1"]; got != device || ok != (device != "") {
+		t.Fatalf("tracked active[s1] = (%q, %v), want %q (u.apply missed returning s1)", got, ok, device)
 	}
 }
 
@@ -80,6 +100,27 @@ func TestUsageFollowsEvents(t *testing.T) {
 			},
 			"Laptop",
 		},
+		{
+			"app renamed to another device transfers use",
+			[]rex.Event{owned("b1", "laptop"), rex.ClientUpserted{Client: appClient("laptop", "Studio")}},
+			"Studio",
+		},
+		{
+			"app downgraded to CLI ends use",
+			[]rex.Event{
+				owned("b1", "laptop"),
+				rex.ClientUpserted{Client: rex.ClientInfo{ClientID: "laptop", Info: rex.ClientMeta{Kind: "cli", Label: "Laptop"}}},
+			},
+			"",
+		},
+		{
+			"CLI upsert leaves active user untouched",
+			[]rex.Event{
+				owned("b1", "laptop"),
+				rex.ClientUpserted{Client: rex.ClientInfo{ClientID: "probe", Info: rex.ClientMeta{Kind: "cli", Label: "probe-1"}}},
+			},
+			"Laptop",
+		},
 		{"destroyed session has no user", []rex.Event{owned("b1", "laptop"), rex.SessionDestroyed{SessionID: "s1"}}, ""},
 		{
 			"other sessions do not interfere",
@@ -91,11 +132,27 @@ func TestUsageFollowsEvents(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			u := newUsage(testClients())
+			active := make(map[rex.SessionID]rex.Device)
 			for _, ev := range tc.events {
-				u.apply(ev)
+				reconcileTracked(u, active, u.apply(ev))
 			}
-			wantUser(t, u, tc.want)
+			wantTrackedUser(t, u, active, tc.want)
 		})
+	}
+}
+
+func TestUsageApplyIgnoresUnchangedClientUpserts(t *testing.T) {
+	t.Parallel()
+
+	u := newUsage(testClients())
+	u.apply(owned("b1", "laptop"))
+
+	if ids := u.apply(rex.ClientUpserted{Client: appClient("laptop", "Laptop")}); len(ids) != 0 {
+		t.Fatalf("unchanged app upsert returned %v, want empty", ids)
+	}
+	probe := rex.ClientInfo{ClientID: "probe", Info: rex.ClientMeta{Kind: "cli", Label: "probe-1"}}
+	if ids := u.apply(rex.ClientUpserted{Client: probe}); len(ids) != 0 {
+		t.Fatalf("CLI probe upsert returned %v, want empty", ids)
 	}
 }
 
@@ -132,6 +189,15 @@ func TestUsageStartsFromSnapshot(t *testing.T) {
 			wantUser(t, u, tc.want)
 		})
 	}
+
+	t.Run("reloading replaces stale blocks", func(t *testing.T) {
+		t.Parallel()
+		u := newUsage(testClients())
+		u.load("s1", view("laptop"))
+		wantUser(t, u, "Laptop")
+		u.load("s1", rex.SessionView{})
+		wantUser(t, u, "")
+	})
 }
 
 // Recorded from Rex 1.0.1 with two Macs sharing a session, IDs shortened: one splits
@@ -161,15 +227,16 @@ func TestUsageFollowsRecordedDeviceSwitch(t *testing.T) {
 	}
 
 	u := newUsage(testClients())
-	u.apply(owned("block:left", "laptop"))
+	active := make(map[rex.SessionID]rex.Device)
+	reconcileTracked(u, active, u.apply(owned("block:left", "laptop")))
 	for _, step := range steps {
 		for _, event := range step.events {
 			ev, err := rex.ParseEvent([]byte(`{"type":"session_event","payload":{"session_id":"s1","event":` + event + `}}`))
 			if err != nil {
 				t.Fatalf("ParseEvent(%s): %v", event, err)
 			}
-			u.apply(ev)
+			reconcileTracked(u, active, u.apply(ev))
 		}
-		wantUser(t, u, step.want)
+		wantTrackedUser(t, u, active, step.want)
 	}
 }
