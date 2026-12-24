@@ -12,6 +12,8 @@
     automerge: false,
     labels: ["security"],
   },
+  // Also checks OSV, which blocks updates to releases known to be malicious.
+  osvVulnerabilityAlerts: true,
   // The default patterns do not list the env-specific config CI reads.
   mise: {
     managerFilePatterns: ["/(^|/)mise\\.ci\\.toml$/"],
@@ -24,6 +26,19 @@
       groupName: "non-major dependencies",
       schedule: ["before 6am on monday"],
       automerge: true,
+    },
+    {
+      // Go fixes standard library vulnerabilities in patch releases, and no
+      // alert covers the Go version in mise.toml. So every Go patch skips the
+      // wait and the weekly group, and a person reviews it.
+      matchManagers: ["mise"],
+      matchDepNames: ["go"],
+      matchUpdateTypes: ["patch"],
+      groupName: null,
+      schedule: ["at any time"],
+      minimumReleaseAge: null,
+      automerge: false,
+      labels: ["security"],
     },
     {
       // Rex runs its config on Lua 5.1.
