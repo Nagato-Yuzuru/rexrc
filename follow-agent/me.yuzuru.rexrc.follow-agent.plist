@@ -25,9 +25,9 @@
 	<string>Background</string>
 
 	<key>StandardOutPath</key>
-	<string>/tmp/rex-follow-agent.log</string>
+	<string>/Users/REPLACE_USER/Library/Logs/rex-follow-agent.log</string>
 
 	<key>StandardErrorPath</key>
-	<string>/tmp/rex-follow-agent.log</string>
+	<string>/Users/REPLACE_USER/Library/Logs/rex-follow-agent.log</string>
 </dict>
 </plist>

@@ -55,4 +55,4 @@ After editing the plist, run `bootout` and then `bootstrap`. `kickstart` keeps t
 launchctl bootout "gui/$(id -u)/me.yuzuru.rexrc.follow-agent"
 ```
 
-Logs go to `/tmp/rex-follow-agent.log`.
+Logs go to `~/Library/Logs/rex-follow-agent.log`.
