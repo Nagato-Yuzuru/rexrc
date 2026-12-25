@@ -26,10 +26,6 @@ const (
 	policySettleDelay     = 150 * time.Millisecond // coalesces non-atomic truncate+write saves after a file event
 	pendingRescanInterval = 10 * time.Second
 	steadyRescanInterval  = 60 * time.Second
-
-	watchInitialBackoff = time.Second
-	watchMaxBackoff     = 15 * time.Second
-	watchHealthyReset   = 30 * time.Second
 )
 
 // HostClient combines session-following operations with read-only server identity RPCs.
@@ -556,7 +552,7 @@ type eventOpener interface {
 }
 
 func (s *supervisor) watchHostEvents(ctx context.Context, source eventOpener, notifyConnect bool) {
-	var delay time.Duration
+	bo := follow.NewBackoff()
 	var hadConnect bool
 	for {
 		started := time.Now()
@@ -565,10 +561,10 @@ func (s *supervisor) watchHostEvents(ctx context.Context, source eventOpener, no
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(started) >= watchHealthyReset {
-			delay = 0
+		if time.Since(started) >= follow.HealthyResetAfter {
+			bo.Reset()
 		}
-		delay = nextWatchBackoff(delay)
+		delay := bo.NextBackOff()
 		s.logger.Debug("host list event stream ended; retrying",
 			"backoff_ms", delay.Milliseconds(),
 			"err", err,
@@ -609,11 +605,4 @@ func (s *supervisor) wake() {
 	case s.wakeCh <- struct{}{}:
 	default:
 	}
-}
-
-func nextWatchBackoff(prev time.Duration) time.Duration {
-	if prev <= 0 {
-		return watchInitialBackoff
-	}
-	return min(prev*2, watchMaxBackoff)
 }
