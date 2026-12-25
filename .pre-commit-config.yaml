@@ -64,10 +64,10 @@ repos:
         language: system
         entry: zsh -n
         files: \.zsh$
-      - id: jactionlint
-        name: jactionlint (GitHub Actions lint)
+      - id: arbitre
+        name: arbitre (GitHub Actions lint)
         language: system
-        entry: mise exec -- jactionlint
+        entry: mise exec -- arbitre
         files: ^\.github/
         pass_filenames: false
       - id: taplo
