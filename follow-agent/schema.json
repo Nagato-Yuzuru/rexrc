@@ -22,15 +22,8 @@
             "minLength": 1
           }
         },
-        "additionalProperties": false,
-        "anyOf": [
-          {
-            "required": ["endpoint"]
-          },
-          {
-            "required": ["host_id"]
-          }
-        ]
+        "required": ["endpoint"],
+        "additionalProperties": false
       },
       "description": "Remote server rules allowed to receive this Mac's forwarded SSH agent."
     },
@@ -94,15 +87,8 @@
                   "minLength": 1
                 }
               },
-              "additionalProperties": false,
-              "anyOf": [
-                {
-                  "required": ["endpoint"]
-                },
-                {
-                  "required": ["host_id"]
-                }
-              ]
+              "required": ["endpoint"],
+              "additionalProperties": false
             },
             "description": "Additional allow rules active only on this Mac."
           },

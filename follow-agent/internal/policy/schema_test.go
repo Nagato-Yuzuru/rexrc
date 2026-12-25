@@ -18,29 +18,42 @@ const jsonSchemaDraft202012 = "https://json-schema.org/draft/2020-12/schema"
 
 var updateSchema = flag.Bool("update", false, "rewrite follow-agent/schema.json from policy structs")
 
-func buildSchema(t *testing.T) *jsonschema.Schema {
+func buildRuleSchema(t *testing.T, requireEndpoint bool) *jsonschema.Schema {
 	t.Helper()
 
-	ruleSchema, err := jsonschema.For[rawRule](nil)
+	s, err := jsonschema.For[rawRule](nil)
 	if err != nil {
 		t.Fatalf("jsonschema.For[rawRule]: %v", err)
 	}
-	for _, prop := range ruleSchema.Properties {
+	for _, prop := range s.Properties {
 		prop.MinLength = new(1)
 	}
-	ruleSchema.AnyOf = []*jsonschema.Schema{
-		{Required: []string{"endpoint"}},
-		{Required: []string{"host_id"}},
+	if requireEndpoint {
+		s.Required = []string{"endpoint"}
+	} else {
+		s.AnyOf = []*jsonschema.Schema{
+			{Required: []string{"endpoint"}},
+			{Required: []string{"host_id"}},
+		}
 	}
+	return s
+}
+
+func buildSchema(t *testing.T) *jsonschema.Schema {
+	t.Helper()
+
+	denyRuleSchema := buildRuleSchema(t, false)
 
 	root, err := jsonschema.For[rawFile](&jsonschema.ForOptions{
 		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
-			reflect.TypeFor[rawRule](): ruleSchema,
+			reflect.TypeFor[rawRule](): denyRuleSchema,
 		},
 	})
 	if err != nil {
 		t.Fatalf("jsonschema.For[rawFile]: %v", err)
 	}
+	root.Properties["allow"].Items = buildRuleSchema(t, true)
+	root.Properties["devices"].AdditionalProperties.Properties["allow"].Items = buildRuleSchema(t, true)
 	root.Schema = jsonSchemaDraft202012
 	root.Title = "follow-agent policy"
 	root.Description = "Allow and deny rules controlling which remote Rex servers may receive this Mac's forwarded SSH agent."
@@ -114,9 +127,35 @@ deny = [
 			wantErr: false,
 		},
 		{
-			name: "account without endpoint or host_id fails anyOf",
+			name: "allow with only host_id fails required endpoint",
 			toml: `
 [[allow]]
+host_id = "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10"
+`,
+			wantErr: true,
+		},
+		{
+			name: "device allow with only host_id fails required endpoint",
+			toml: `
+[devices."Work-MBP"]
+allow = [
+  { host_id = "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10" },
+]
+`,
+			wantErr: true,
+		},
+		{
+			name: "deny with only host_id succeeds",
+			toml: `
+[[deny]]
+host_id = "0e9d6c1f-4a3b-4a52-9c85-2f6d3f6f2f10"
+`,
+			wantErr: false,
+		},
+		{
+			name: "account without endpoint or host_id fails anyOf",
+			toml: `
+[[deny]]
 account = "yuzuru"
 `,
 			wantErr: true,

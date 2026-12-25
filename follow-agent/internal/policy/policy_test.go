@@ -3,6 +3,7 @@ package policy_test
 import (
 	"errors"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
@@ -71,6 +72,230 @@ endpiont = "*.ts.net"
 			toml: `
 [[allow]]
 account = "yuzuru"
+`,
+		},
+		{
+			name: "allow with only host_id is rejected",
+			toml: `
+[[allow]]
+host_id = "host-1"
+`,
+		},
+		{
+			name: "device allow with only host_id is rejected",
+			toml: `
+[devices.Laptop]
+allow = [{ host_id = "host-1" }]
+`,
+		},
+		{
+			name: "port wildcard asterisk is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:*"
+`,
+		},
+		{
+			name: "port wildcard question mark is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:729?"
+`,
+		},
+		{
+			name: "port wildcard character class is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:729[78]"
+`,
+		},
+		{
+			name: "port range dash is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:7290-7299"
+`,
+		},
+		{
+			name: "empty trailing colon port is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:"
+`,
+		},
+		{
+			name: "port zero is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:0"
+`,
+		},
+		{
+			name: "port above 65535 is rejected",
+			toml: `
+[[allow]]
+endpoint = "box.ts.net:65536"
+`,
+		},
+		{
+			name: "host wildcard question mark is rejected",
+			toml: `
+[[allow]]
+endpoint = "lab?.ts.net"
+`,
+		},
+		{
+			name: "host character class is rejected",
+			toml: `
+[[allow]]
+endpoint = "lab[ab].ts.net"
+`,
+		},
+		{
+			name: "path wildcard question mark is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab.ts.net/v?"
+`,
+		},
+		{
+			name: "path character class is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab.ts.net/v[12]"
+`,
+		},
+		{
+			name: "query string is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab.ts.net/rex?foo=bar"
+`,
+		},
+		{
+			name: "fragment is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab.ts.net#frag"
+`,
+		},
+		{
+			name: "backslash is rejected",
+			toml: `
+[[allow]]
+endpoint = 'https://lab.ts.net\evil'
+`,
+		},
+		{
+			name: "scheme without known default port requires explicit port",
+			toml: `
+[[allow]]
+endpoint = "ftp://lab.ts.net"
+`,
+		},
+		{
+			name: "password in userinfo is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://user:pass@lab.ts.net"
+`,
+		},
+		{
+			name: "empty username before @ is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://@lab.ts.net"
+`,
+		},
+		{
+			name: "percent escape in host is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab%2Ets.net"
+`,
+		},
+		{
+			name: "percent escape in userinfo is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://user%20@lab.ts.net"
+`,
+		},
+		{
+			name: "unbracketed IPv6 is rejected",
+			toml: `
+[[allow]]
+endpoint = "fd7a::1"
+`,
+		},
+		{
+			name: "bracketed IPv4 is rejected",
+			toml: `
+[[allow]]
+endpoint = "[127.0.0.1]"
+`,
+		},
+		{
+			name: "IPv6 zone is rejected",
+			toml: `
+[[allow]]
+endpoint = "[fe80::1%eth0]:7297"
+`,
+		},
+		{
+			name: "trailing double dot hostname is rejected",
+			toml: `
+[[allow]]
+endpoint = "lab.."
+`,
+		},
+		{
+			name: "leading empty label hostname is rejected",
+			toml: `
+[[allow]]
+endpoint = ".ts.net"
+`,
+		},
+		{
+			name: "interior empty label hostname is rejected",
+			toml: `
+[[allow]]
+endpoint = "lab..ts.net"
+`,
+		},
+		{
+			name: "non-canonical leading-zero IPv4 is rejected",
+			toml: `
+[[allow]]
+endpoint = "10.0.0.05"
+`,
+		},
+		{
+			name: "hex IPv4 is rejected",
+			toml: `
+[[allow]]
+endpoint = "0x0a000005"
+`,
+		},
+		{
+			name: "short IPv4 is rejected",
+			toml: `
+[[allow]]
+endpoint = "10.0.5"
+`,
+		},
+		{
+			name: "percent escape in path is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab.ts.net/admin%23x"
+`,
+		},
+		{
+			name: "control char in endpoint is rejected",
+			toml: `
+[[allow]]
+endpoint = "https://lab.ts.net/a\u0000b"
 `,
 		},
 		{
@@ -365,7 +590,7 @@ func TestUnderspecifiedEndpoints(t *testing.T) {
 				t.Errorf("as allow rule: Allows = %v, want %v", got, tc.wantAllow)
 			}
 
-			deny, err := policy.Parse([]byte("[[allow]]\nhost_id = \"h1\"\n[[deny]]\nendpoint = \""+tc.rule+"\"\n"), "Laptop")
+			deny, err := policy.Parse([]byte("[[allow]]\nendpoint = \"*\"\nhost_id = \"h1\"\n[[deny]]\nendpoint = \""+tc.rule+"\"\n"), "Laptop")
 			if err != nil {
 				t.Fatalf("Parse(deny): %v", err)
 			}
@@ -397,7 +622,11 @@ func TestAmbiguousEndpointsAreRejected(t *testing.T) {
 	t.Parallel()
 
 	pol, err := policy.Parse([]byte(`
-allow = [{ endpoint = "*.ts.net" }, { host_id = "h1" }]
+allow = [
+  { endpoint = "*.ts.net" },
+  { endpoint = "[fd7a::1]:7297", host_id = "h1" },
+  { endpoint = "/tmp/lab.sock", host_id = "h1" },
+]
 `), "Laptop")
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -416,6 +645,22 @@ allow = [{ endpoint = "*.ts.net" }, { host_id = "h1" }]
 		"pair://evil.com#.ts.net":      false,
 		"unix://remote/tmp/x.sock":     false,
 		"~/tunnels/prod.sock":          false,
+		"box.ts.net:":                  false,
+		"box.ts.net:0":                 false,
+		"box.ts.net:65536":             false,
+		"https://box.ts.net/*":         false,
+		"10.0.0.05":                    false,
+		"10.0.0.0x5":                   false,
+		"012.0.0.5":                    false,
+		"10.0.5":                       false,
+		"167772165":                    false,
+		"0x0a000005":                   false,
+		"10.0.0.5.":                    false,
+		".ts.net":                      false,
+		"lab..ts.net":                  false,
+		"https://box.ts.net/admin%23x": false,
+		"https://box.ts.net/admin%20x": false,
+		"https://box.ts.net/a\x00b":    false,
 	}
 	for endpoint, want := range tests {
 		if got := pol.Allows(policy.Target{Endpoint: endpoint, HostID: "h1"}); got != want {
@@ -423,6 +668,216 @@ allow = [{ endpoint = "*.ts.net" }, { host_id = "h1" }]
 		}
 		if got := pol.NeedsProbe(endpoint); got != want {
 			t.Errorf("NeedsProbe(%q) = %v, want %v", endpoint, got, want)
+		}
+	}
+}
+
+func TestPortAndHostNormalizationAndTrailingDotAsymmetry(t *testing.T) {
+	t.Parallel()
+
+	// Deny with host_id alone loads even though allow requires endpoint.
+	pol, err := policy.Parse([]byte(`
+[[allow]]
+endpoint = "lab"
+
+[[allow]]
+endpoint = "bad.example.com:443"
+
+[[allow]]
+endpoint = "lab.ts.net"
+
+[[allow]]
+endpoint = "lab.ts.net."
+
+[[allow]]
+endpoint = "[fd7a::1]:7297"
+
+[[allow]]
+endpoint = "10.0.0.5"
+
+[[allow]]
+endpoint = "10.0.0.*"
+
+[[deny]]
+host_id = "revoked-id"
+
+[[deny]]
+endpoint = "bad.example.com:443"
+
+[[deny]]
+endpoint = "lab.ts.net"
+
+[[deny]]
+endpoint = "10.0.0.6"
+`), "Laptop")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		target policy.Target
+		want   bool
+	}{
+		{
+			name:   "non-canonical IPv4 cannot bypass deny under wildcard allow",
+			target: policy.Target{Endpoint: "10.0.0.06", HostID: "h1"},
+			want:   false,
+		},
+		{
+			name:   "deny with only host_id blocks target",
+			target: policy.Target{Endpoint: "lab", HostID: "revoked-id"},
+			want:   false,
+		},
+		{
+			name:   "allow lab does not approve lab.",
+			target: policy.Target{Endpoint: "lab.", HostID: "h1"},
+			want:   false,
+		},
+		{
+			name:   "allow lab approves lab",
+			target: policy.Target{Endpoint: "lab", HostID: "h1"},
+			want:   true,
+		},
+		{
+			name:   "deny bad.example.com:443 blocks leading-zero port 0443",
+			target: policy.Target{Endpoint: "bad.example.com:0443", HostID: "h1"},
+			want:   false,
+		},
+		{
+			name:   "deny bad.example.com:443 blocks trailing-dot host with port",
+			target: policy.Target{Endpoint: "bad.example.com.:443", HostID: "h1"},
+			want:   false,
+		},
+		{
+			name:   "deny lab.ts.net blocks lab.ts.net.",
+			target: policy.Target{Endpoint: "lab.ts.net.", HostID: "h1"},
+			want:   false,
+		},
+		{
+			name:   "IPv6 expands and normalizes leading zeros",
+			target: policy.Target{Endpoint: "[FD7A:0000::0001]:07297", HostID: "h1"},
+			want:   true,
+		},
+		{
+			name:   "IPv4-mapped IPv6 normalizes to IPv4",
+			target: policy.Target{Endpoint: "[::ffff:10.0.0.5]", HostID: "h1"},
+			want:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := pol.Allows(tc.target); got != tc.want {
+				t.Fatalf("Allows(%+v) = %v, want %v", tc.target, got, tc.want)
+			}
+		})
+	}
+
+	// Trailing dot on deny side blocks target without trailing dot.
+	denyDot, err := policy.Parse([]byte(`
+[[allow]]
+endpoint = "*.ts.net"
+
+[[deny]]
+endpoint = "lab.ts.net."
+`), "Laptop")
+	if err != nil {
+		t.Fatalf("Parse(denyDot): %v", err)
+	}
+	if denyDot.Allows(policy.Target{Endpoint: "lab.ts.net", HostID: "h1"}) {
+		t.Fatal("deny = lab.ts.net. should block lab.ts.net")
+	}
+
+	// Path normalization: "" and "/" normalize to ""; rules allow * in path;
+	// uncleaned segments like //admin or /a/../admin normalize cleanly.
+	pathPol, err := policy.Parse([]byte(`
+[[allow]]
+endpoint = "https://box.ts.net/"
+
+[[allow]]
+endpoint = "https://api.ts.net/rex/*"
+
+[[deny]]
+endpoint = "https://box.ts.net/admin"
+`), "Laptop")
+	if err != nil {
+		t.Fatalf("Parse(pathPol): %v", err)
+	}
+	if !pathPol.Allows(policy.Target{Endpoint: "https://box.ts.net", HostID: "h1"}) {
+		t.Fatal("expected rule with trailing / to match bare host")
+	}
+	if !pathPol.Allows(policy.Target{Endpoint: "https://api.ts.net/rex/dev", HostID: "h1"}) {
+		t.Fatal("expected path glob /rex/* to match /rex/dev")
+	}
+	if pathPol.Allows(policy.Target{Endpoint: "https://api.ts.net/other", HostID: "h1"}) {
+		t.Fatal("did not expect path glob /rex/* to match /other")
+	}
+	for _, bypass := range []string{
+		"https://box.ts.net//admin",
+		"https://box.ts.net/a/../admin",
+		"https://box.ts.net/admin/",
+		"https://box.ts.net/admin%23x",
+	} {
+		if pathPol.Allows(policy.Target{Endpoint: bypass, HostID: "h1"}) {
+			t.Fatalf("expected deny /admin to block %q", bypass)
+		}
+	}
+}
+
+func TestDialAddresses(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		endpoint string
+		want     []string
+	}{
+		{
+			endpoint: "devbox",
+			want:     []string{"https://devbox:443", "https://devbox:7297", "http://devbox:7297"},
+		},
+		{
+			endpoint: "https://devbox",
+			want:     []string{"https://devbox:443"},
+		},
+		{
+			endpoint: "10.0.0.5:7297",
+			want:     []string{"https://10.0.0.5:7297", "http://10.0.0.5:7297"},
+		},
+		{
+			endpoint: "devbox.",
+			want:     []string{"https://devbox.:443", "https://devbox.:7297", "http://devbox.:7297"},
+		},
+		{
+			endpoint: "https://alice@DEVBOX:0443/",
+			want:     []string{"https://alice@devbox:443"},
+		},
+		{
+			endpoint: "[FD7A:0000::0001]:07297",
+			want:     []string{"https://[fd7a::1]:7297", "http://[fd7a::1]:7297"},
+		},
+		{
+			endpoint: "[::ffff:10.0.0.5]:7297",
+			want:     []string{"https://10.0.0.5:7297", "http://10.0.0.5:7297"},
+		},
+		{
+			endpoint: "unix:///tmp/lab.sock",
+			want:     []string{"unix:///tmp/lab.sock"},
+		},
+		{
+			endpoint: " /tmp/lab.sock ",
+			want:     []string{"/tmp/lab.sock"},
+		},
+		{
+			endpoint: "bad?.ts.net",
+			want:     nil,
+		},
+	}
+
+	for _, tc := range tests {
+		got := policy.DialAddresses(tc.endpoint)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("DialAddresses(%q) = %v, want %v", tc.endpoint, got, tc.want)
 		}
 	}
 }

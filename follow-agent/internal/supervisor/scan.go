@@ -75,7 +75,6 @@ type prober struct {
 	logger     *slog.Logger
 	pol        policy.Policy
 	local      localIdentity
-	saved      []rex.ListedHostEntry
 	covered    map[rex.HostID]struct{} // hosts already followed
 }
 
@@ -133,10 +132,8 @@ func (p *prober) probeEntry(ctx context.Context, endpoints []string) probeResult
 }
 
 func (p *prober) probeEndpoint(ctx context.Context, endpoint rex.Host) probeResult {
-	addresses := dialAddresses(string(endpoint), p.saved)
+	addresses := policy.DialAddresses(string(endpoint))
 	if len(addresses) == 0 {
-		p.logger.Warn("skipping endpoint that is also the label of a host with other endpoints; add a port to it",
-			"host", string(endpoint))
 		return probeResult{}
 	}
 	for _, address := range addresses {
@@ -185,29 +182,4 @@ func (p *prober) judge(ctx context.Context, endpoint rex.Host, client HostClient
 		return probeResult{}
 	}
 	return probeResult{target: &verifiedTarget{endpoint: endpoint, id: id, client: client}}
-}
-
-// dialAddresses returns what to pass to `rex -S` to reach endpoint itself.
-// Rex reads a value without a port as a host label first, so an endpoint spelled like
-// the label of a host with other endpoints could lead to an address that policy
-// never saw. The result is empty if no unambiguous spelling exists.
-func dialAddresses(endpoint string, saved []rex.ListedHostEntry) []string {
-	if policy.HasPort(endpoint) || !isLabelOfOtherEndpoints(endpoint, saved) {
-		return []string{endpoint}
-	}
-	return policy.ExplicitAddresses(endpoint)
-}
-
-func isLabelOfOtherEndpoints(name string, saved []rex.ListedHostEntry) bool {
-	for _, entry := range saved {
-		if !strings.EqualFold(strings.TrimSpace(entry.Host.Label), name) {
-			continue
-		}
-		for _, other := range entry.Host.Endpoints {
-			if !strings.EqualFold(strings.TrimSpace(other), name) {
-				return true
-			}
-		}
-	}
-	return false
 }

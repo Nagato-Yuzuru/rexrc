@@ -382,10 +382,10 @@ account = "yuzuru"
 		untrusted := newFakeRemote("host-evil", "yuzuru", "Laptop")
 		lab := newFakeRemote("host-lab", "yuzuru", "Laptop")
 
-		h.remotes["colas.tail43b480.ts.net"] = colas
-		h.remotes["alias-to-self.tail43b480.ts.net"] = selfAlias
-		h.remotes["shared.tail43b480.ts.net"] = sharedAcct
-		h.remotes["evil.example.com"] = untrusted
+		h.remotes["https://colas.tail43b480.ts.net:443"] = colas
+		h.remotes["https://alias-to-self.tail43b480.ts.net:443"] = selfAlias
+		h.remotes["https://shared.tail43b480.ts.net:443"] = sharedAcct
+		h.remotes["https://evil.example.com:443"] = untrusted
 		h.remotes["unix:///tmp/linux-lab-1.sock"] = lab
 
 		// Initial host list includes self (both direct DNS and alias returning host-self),
@@ -466,7 +466,7 @@ account = "yuzuru"
 		lab := newFakeRemote("host-lab-trusted", "yuzuru", "Laptop")
 		box2 := newFakeRemote("host-box2", "yuzuru", "Laptop")
 		h.remotes["unix:///tmp/lab.sock"] = lab
-		h.remotes["box2.tail43b480.ts.net"] = box2
+		h.remotes["https://box2.tail43b480.ts.net:443"] = box2
 		h.sockets[fspath.MustParse("/tmp/lab.sock")] = true
 
 		h.local.setHosts(
@@ -540,9 +540,9 @@ endpoint = "*.tail43b480.ts.net"
 		extra := newFakeRemote("host-extra", "yuzuru", "Laptop")
 
 		h.remotes["unix:///tmp/lab.sock"] = labViaSock
-		h.remotes["lab.tail43b480.ts.net"] = labViaTail
+		h.remotes["https://lab.tail43b480.ts.net:443"] = labViaTail
 		h.remotes["home.tail43b480.ts.net"] = remoteHome
-		h.remotes["extra.tail43b480.ts.net"] = extra
+		h.remotes["https://extra.tail43b480.ts.net:443"] = extra
 
 		// Configure a remote Home server and a host with two endpoints (unix socket offline initially).
 		h.local.mu.Lock()

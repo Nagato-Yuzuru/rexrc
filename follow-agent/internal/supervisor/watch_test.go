@@ -151,7 +151,7 @@ func TestRealFSNotifyReloadsDirectEditsAtomicRenamesAndSymlinks(t *testing.T) {
 		done <- supervisor.Run(ctx, supervisor.Env{
 			Local: local,
 			NewClient: func(ep rex.Host) (supervisor.HostClient, error) {
-				if ep == "box.ts.net" {
+				if ep == "https://box.ts.net:443" {
 					return box, nil
 				}
 				return nil, errors.New("unknown endpoint " + string(ep))
@@ -234,7 +234,7 @@ func TestRealFSNotifyMissingPolicyDirLogsWarnOnce(t *testing.T) {
 		done <- supervisor.Run(ctx, supervisor.Env{
 			Local: local,
 			NewClient: func(ep rex.Host) (supervisor.HostClient, error) {
-				if ep == "box.ts.net" {
+				if ep == "https://box.ts.net:443" {
 					return box, nil
 				}
 				return nil, errors.New("unknown endpoint " + string(ep))
