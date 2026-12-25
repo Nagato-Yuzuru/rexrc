@@ -40,3 +40,6 @@ jobs:
 
       - name: Python unit tests
         run: uv run tests/unit/test_layout_picker.py
+
+      - name: Go unit tests
+        run: go -C follow-agent test -race ./...
