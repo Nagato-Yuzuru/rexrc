@@ -41,6 +41,17 @@ repos:
         language: system
         entry: mise exec -- ruff check --fix
         types: [python]
+      - id: gofmt
+        name: gofmt (Go format)
+        language: system
+        entry: mise exec -- gofmt -w
+        types: [go]
+      - id: golangci-lint
+        name: golangci-lint (Go lint)
+        language: system
+        entry: mise exec -C follow-agent -- golangci-lint run
+        files: ^follow-agent/
+        pass_filenames: false
       - id: zsh-syntax
         name: zsh -n (zsh syntax)
         language: system
