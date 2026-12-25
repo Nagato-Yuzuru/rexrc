@@ -40,6 +40,7 @@ deny = [{ endpoint = "unix:///tmp/linux-lab-*.sock" }]
 - A forward covers a whole session, not one pane, and any process running under the remote account can use your agent while it is up.
 - Shells that set `SSH_AUTH_SOCK` themselves do not see the forwarded agent.
 - Macs are identified by `ComputerName`, which must be unique. Renaming a Mac requires a restart.
+- After pointing a policy symlink (or a symlinked directory on its path) somewhere else, send `SIGHUP`; until then, the old rules stay in force, including for a new `deny` rule.
 
 ## Per-command override
 

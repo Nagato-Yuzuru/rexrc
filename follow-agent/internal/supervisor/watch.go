@@ -15,9 +15,8 @@ import (
 type PolicyWatchFunc func(ctx context.Context, paths []fspath.Path, logger *slog.Logger, onChange func()) error
 
 type policyWatchPlan struct {
-	dirs     map[fspath.Path]struct{}
-	files    map[fspath.Path]struct{}
-	stepDirs map[fspath.Path]struct{}
+	dirs  map[fspath.Path]struct{}
+	files map[fspath.Path]struct{}
 }
 
 func watchPolicyFiles(ctx context.Context, paths []fspath.Path, logger *slog.Logger, onChange func()) error {
@@ -36,7 +35,8 @@ func watchPolicyFiles(ctx context.Context, paths []fspath.Path, logger *slog.Log
 	}()
 
 	plan := buildWatchPlan(targets)
-	activeDirs, _ := applyWatchPlan(watcher, nil, plan.dirs, logger)
+	warned := make(map[fspath.Path]struct{})
+	activeDirs := applyWatchPlan(watcher, nil, plan.dirs, warned, logger)
 	// Close the startup gap between initial policy.Load and watcher registration.
 	onChange()
 
@@ -54,12 +54,11 @@ func watchPolicyFiles(ctx context.Context, paths []fspath.Path, logger *slog.Log
 				return nil
 			}
 			matchedFile, needsResync := planMatchesEvent(plan, ev)
-			var addedDir bool
 			if needsResync {
 				plan = buildWatchPlan(targets)
-				activeDirs, addedDir = applyWatchPlan(watcher, activeDirs, plan.dirs, logger)
+				activeDirs = applyWatchPlan(watcher, activeDirs, plan.dirs, warned, logger)
 			}
-			if matchedFile || addedDir {
+			if matchedFile {
 				onChange()
 			}
 		}
@@ -83,9 +82,8 @@ func normalizeWatchTargets(paths []fspath.Path) []fspath.Path {
 
 func buildWatchPlan(targets []fspath.Path) policyWatchPlan {
 	plan := policyWatchPlan{
-		dirs:     make(map[fspath.Path]struct{}),
-		files:    make(map[fspath.Path]struct{}),
-		stepDirs: make(map[fspath.Path]struct{}),
+		dirs:  make(map[fspath.Path]struct{}),
+		files: make(map[fspath.Path]struct{}),
 	}
 	for _, target := range targets {
 		planOneTarget(target, &plan)
@@ -94,24 +92,10 @@ func buildWatchPlan(targets []fspath.Path) policyWatchPlan {
 }
 
 func planOneTarget(target fspath.Path, plan *policyWatchPlan) {
-	dir := target.Dir()
-	base := target.Base()
-
-	if info, err := os.Stat(dir.String()); err == nil && info.IsDir() {
-		registerTargetFile(plan, dir, base)
-		if linfo, lerr := os.Lstat(target.String()); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
-			if realTarget, rerr := target.EvalSymlinks(); rerr == nil {
-				registerTargetFile(plan, realTarget.Dir(), realTarget.Base())
-			}
-		}
-		return
-	}
-
-	ancestor, nextChild := nearestExistingAncestor(dir)
-	if !ancestor.IsZero() {
-		plan.dirs[ancestor] = struct{}{}
-		if !nextChild.IsZero() {
-			recordStepPath(plan, nextChild)
+	registerTargetFile(plan, target.Dir(), target.Base())
+	if linfo, lerr := os.Lstat(target.String()); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		if realTarget, rerr := target.EvalSymlinks(); rerr == nil {
+			registerTargetFile(plan, realTarget.Dir(), realTarget.Base())
 		}
 	}
 }
@@ -124,52 +108,33 @@ func registerTargetFile(plan *policyWatchPlan, dir fspath.Path, base string) {
 	}
 }
 
-func recordStepPath(plan *policyWatchPlan, stepPath fspath.Path) {
-	plan.stepDirs[stepPath] = struct{}{}
-	if realParent, err := stepPath.Dir().EvalSymlinks(); err == nil {
-		plan.stepDirs[realParent.Join(stepPath.Base())] = struct{}{}
-	}
-}
-
-func nearestExistingAncestor(missingDir fspath.Path) (fspath.Path, fspath.Path) {
-	child := missingDir
-	for {
-		parent := child.Dir()
-		if parent == child || parent.IsZero() {
-			return fspath.Path{}, fspath.Path{}
-		}
-		if info, err := os.Stat(parent.String()); err == nil && info.IsDir() {
-			return parent, child
-		}
-		child = parent
-	}
-}
-
 func applyWatchPlan(
 	watcher *fsnotify.Watcher,
-	prev, next map[fspath.Path]struct{},
+	prev, next, warned map[fspath.Path]struct{},
 	logger *slog.Logger,
-) (map[fspath.Path]struct{}, bool) {
+) map[fspath.Path]struct{} {
 	active := make(map[fspath.Path]struct{}, len(next))
 	for dir := range prev {
 		if _, keep := next[dir]; !keep {
 			_ = watcher.Remove(dir.String()) //nolint:errcheck // directory may already have been deleted from disk
 		}
 	}
-	var added bool
 	for dir := range next {
 		if _, already := prev[dir]; already {
 			active[dir] = struct{}{}
 			continue
 		}
 		if err := watcher.Add(dir.String()); err != nil {
-			logger.Debug("failed to watch policy directory", "dir", dir, "err", err)
+			if _, seen := warned[dir]; !seen {
+				logger.Warn("failed to watch policy directory", "dir", dir, "err", err)
+				warned[dir] = struct{}{}
+			}
 			continue
 		}
+		delete(warned, dir)
 		active[dir] = struct{}{}
-		added = true
 	}
-	return active, added
+	return active
 }
 
 func planMatchesEvent(plan policyWatchPlan, ev fsnotify.Event) (bool, bool) {
@@ -177,11 +142,8 @@ func planMatchesEvent(plan policyWatchPlan, ev fsnotify.Event) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	if _, isStep := plan.stepDirs[evPath]; isStep {
-		return false, true
-	}
 	if _, isDir := plan.dirs[evPath]; isDir && ev.Has(fsnotify.Remove|fsnotify.Rename) {
-		return true, true
+		return true, false
 	}
 	if _, isTarget := plan.files[evPath]; !isTarget {
 		return false, false
