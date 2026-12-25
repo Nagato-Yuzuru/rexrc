@@ -52,6 +52,13 @@ repos:
         entry: mise exec -C follow-agent -- golangci-lint run
         files: ^follow-agent/
         pass_filenames: false
+      # Needs the network, so it runs only when dependencies change; vuln.yml covers the rest.
+      - id: govulncheck
+        name: govulncheck (Go vulnerabilities)
+        language: system
+        entry: mise run vuln
+        files: ^follow-agent/go\.(mod|sum)$
+        pass_filenames: false
       - id: zsh-syntax
         name: zsh -n (zsh syntax)
         language: system
