@@ -5,7 +5,7 @@ Works only in a background window it creates in $REX_SESSION and always closes,
 and drives every rex call with an explicit block: an empty target would fall
 back to the focused pane, which is the user's.
 
-    mise run test
+    python3 tests/smoke.py
 """
 
 from __future__ import annotations
