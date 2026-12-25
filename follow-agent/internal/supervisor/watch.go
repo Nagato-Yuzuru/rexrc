@@ -4,15 +4,143 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 )
 
 // PolicyWatchFunc watches paths until ctx ends, calling onChange whenever any
 // listed policy file (or its directory / symlink target) changes on disk.
 type PolicyWatchFunc func(ctx context.Context, paths []fspath.Path, logger *slog.Logger, onChange func()) error
+
+// policySource watches policy files and SIGHUP reload signals, coalesces bursts
+// of file edits behind a settle timer, and emits each newly loaded Policy.
+type policySource struct {
+	sources       []policy.Source
+	device        rex.Device
+	reloadSignals <-chan os.Signal
+	watchPolicy   PolicyWatchFunc
+	logger        *slog.Logger
+
+	polFP       policy.Fingerprint
+	lastLoadErr string
+	policyCh    chan struct{} // capacity 1: coalesces bursts of file watcher notifications
+	changesCh   chan policy.Policy
+	wg          sync.WaitGroup
+}
+
+func newPolicySource(
+	sources []policy.Source,
+	device rex.Device,
+	reloadSignals <-chan os.Signal,
+	watchPolicy PolicyWatchFunc,
+	initialFP policy.Fingerprint,
+	logger *slog.Logger,
+) *policySource {
+	return &policySource{
+		sources:       sources,
+		device:        device,
+		reloadSignals: reloadSignals,
+		watchPolicy:   watchPolicy,
+		logger:        logger,
+		polFP:         initialFP,
+		policyCh:      make(chan struct{}, 1),
+		changesCh:     make(chan policy.Policy),
+	}
+}
+
+func (p *policySource) start(ctx context.Context) {
+	paths := make([]fspath.Path, 0, len(p.sources))
+	for _, src := range p.sources {
+		if !src.Path.IsZero() {
+			paths = append(paths, src.Path)
+		}
+	}
+	if len(paths) > 0 {
+		p.wg.Go(func() {
+			_ = p.watchPolicy(ctx, paths, p.logger, p.notifyEvent) //nolint:errcheck // watcher logs any init failure and SIGHUP stays active
+		})
+	}
+	p.wg.Go(func() {
+		p.run(ctx)
+	})
+}
+
+func (p *policySource) changes() <-chan policy.Policy {
+	return p.changesCh
+}
+
+func (p *policySource) wait() {
+	p.wg.Wait()
+}
+
+func (p *policySource) notifyEvent() {
+	select {
+	case p.policyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *policySource) run(ctx context.Context) {
+	settle := time.NewTimer(policySettleDelay)
+	settle.Stop()
+	defer settle.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.reloadSignals:
+			settle.Stop()
+			p.logger.Info("received reload signal; reloading policy")
+			p.reload(ctx, false)
+		case <-p.policyCh:
+			settle.Reset(policySettleDelay)
+		case <-settle.C:
+			if p.filesChanged() {
+				p.reload(ctx, true)
+			}
+		}
+	}
+}
+
+func (p *policySource) filesChanged() bool {
+	fp, err := policy.Stat(p.sources)
+	if err != nil {
+		p.logLoadError("failed to stat policy files; keeping current policy", err, true)
+		return false
+	}
+	return !fp.Equal(p.polFP)
+}
+
+func (p *policySource) reload(ctx context.Context, dedupErr bool) {
+	pol, fp, err := policy.Load(p.sources, p.device)
+	if err != nil {
+		p.logLoadError("failed to reload policy; keeping current policy", err, dedupErr)
+		return
+	}
+	p.lastLoadErr = ""
+	p.polFP = fp
+	select {
+	case p.changesCh <- pol:
+	case <-ctx.Done():
+	}
+}
+
+// logLoadError suppresses repeated identical errors from file events, while always
+// reporting direct SIGHUP failures.
+func (p *policySource) logLoadError(msg string, err error, dedup bool) {
+	if dedup && err.Error() == p.lastLoadErr {
+		return
+	}
+	p.lastLoadErr = err.Error()
+	p.logger.Error(msg, "err", err) //nolint:sloglint // callers pass static literals
+}
 
 type policyWatchPlan struct {
 	dirs  map[fspath.Path]struct{}

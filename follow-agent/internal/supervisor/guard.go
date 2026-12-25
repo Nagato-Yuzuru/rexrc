@@ -64,34 +64,23 @@ func (g *guardedClient) StartForward(ctx context.Context, session rex.SessionID,
 // answered, or policy no longer allows this one, it evicts the worker and returns
 // errIdentityRejected.
 func (g *guardedClient) verify(ctx context.Context) error {
-	statusCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	status, err := g.ServerStatus(statusCtx)
+	snap := g.guard.Load()
+	_, v, _, err := fetchIdentity(ctx, g.HostClient, g.worker.endpoint, snap.pol, snap.localHostID, &g.worker.id)
 	if err != nil {
 		return errors.Join(errUnverified, err)
 	}
-	snap := g.guard.Load()
-	if status.HostID != g.worker.id.hostID || status.HostID == snap.localHostID {
+	switch v {
+	case verdictApproved:
+		return nil
+	case verdictMissingHostID, verdictThisMachine, verdictHostIDChanged:
 		return g.reject(ctx, "host_id_changed")
-	}
-
-	id := g.worker.id
-	if snap.pol.NeedsAccount(string(g.worker.endpoint), id.hostID) {
-		accCtx, accCancel := context.WithTimeout(ctx, probeTimeout)
-		defer accCancel()
-		account, err := g.ServerAccount(accCtx)
-		if err != nil {
-			return errors.Join(errUnverified, err)
-		}
-		if id.accountKnown && account != id.account {
-			return g.reject(ctx, "account_changed")
-		}
-		id.account, id.accountKnown = account, true
-	}
-	if !snap.pol.Allows(id.target(g.worker.endpoint)) {
+	case verdictAccountChanged:
+		return g.reject(ctx, "account_changed")
+	case verdictNeedsAccount, verdictDisallowedByPolicy:
+		return g.reject(ctx, "disallowed_by_policy")
+	default:
 		return g.reject(ctx, "disallowed_by_policy")
 	}
-	return nil
 }
 
 func (g *guardedClient) reject(ctx context.Context, reason string) error {
