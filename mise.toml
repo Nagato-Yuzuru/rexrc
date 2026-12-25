@@ -10,28 +10,8 @@ jactionlint = "v2.7.1"
 shellcheck = "0.12.0"
 "vfox:jdx/vfox-lua" = "5.1.5"
 
-[tasks.setup-hooks]
-description = "Install prek-managed git hooks (run once after clone)"
-run = "prek install"
-
-[tasks.lint]
-description = "Run every hook over the whole repo"
-run = "prek run --all-files"
-
-[tasks.test]
-description = "Unit tests: pure Lua and Python logic, no Rex needed (what CI runs)"
-run = [
-  "lua tests/unit/layout_tree_test.lua",
-  "uv run tests/unit/test_layout_picker.py",
-]
-
-[tasks.smoke]
-description = "End-to-end test against the running Rex (run inside a Rex terminal)"
-run = "python3 tests/smoke.py"
-
 [settings]
 lockfile_platforms = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64"]
-
 
 [settings.npm]
 package_manager = "aube"
