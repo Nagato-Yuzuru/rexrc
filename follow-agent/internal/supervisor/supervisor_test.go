@@ -53,14 +53,16 @@ func (f *fakeForwardProc) Wait() error {
 }
 
 type fakeRemote struct {
-	mu           sync.Mutex
-	status       rex.ServerStatus
-	statusErr    error
-	statusDelay  time.Duration
-	account      string
-	accountErr   error
-	statusCalls  int
-	accountCalls int
+	mu            sync.Mutex
+	status        rex.ServerStatus
+	statusErr     error
+	statusDelay   time.Duration
+	account       string
+	accountErr    error
+	openEventsErr error
+	statusCalls   int
+	accountCalls  int
+	rpcCalls      int
 
 	clients       []rex.ClientInfo
 	sessions      []rex.Session
@@ -110,6 +112,7 @@ func (r *fakeRemote) ServerStatus(ctx context.Context) (rex.ServerStatus, error)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.statusCalls++
+	r.rpcCalls++
 	if r.statusErr != nil {
 		return rex.ServerStatus{}, r.statusErr
 	}
@@ -120,6 +123,7 @@ func (r *fakeRemote) ServerAccount(_ context.Context) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.accountCalls++
+	r.rpcCalls++
 	if r.accountErr != nil {
 		return "", r.accountErr
 	}
@@ -127,12 +131,18 @@ func (r *fakeRemote) ServerAccount(_ context.Context) (string, error) {
 }
 
 func (r *fakeRemote) OpenEvents(ctx context.Context) (follow.EventReader, error) {
+	r.mu.Lock()
+	r.rpcCalls++
+	if r.openEventsErr != nil {
+		err := r.openEventsErr
+		r.mu.Unlock()
+		return nil, err
+	}
 	st := &fakeEventStream{
 		ctx:    ctx,
 		events: make(chan rex.Event, 32),
 		errCh:  make(chan error, 1),
 	}
-	r.mu.Lock()
 	r.activeStream = st
 	r.mu.Unlock()
 	return st, nil
@@ -140,6 +150,7 @@ func (r *fakeRemote) OpenEvents(ctx context.Context) (follow.EventReader, error)
 
 func (r *fakeRemote) SendSubscriptionProbe(_ context.Context, label string) error {
 	r.mu.Lock()
+	r.rpcCalls++
 	st := r.activeStream
 	r.mu.Unlock()
 	if st != nil {
@@ -156,24 +167,28 @@ func (r *fakeRemote) SendSubscriptionProbe(_ context.Context, label string) erro
 func (r *fakeRemote) ListClients(_ context.Context) ([]rex.ClientInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.rpcCalls++
 	return slices.Clone(r.clients), nil
 }
 
 func (r *fakeRemote) ListSessions(_ context.Context) ([]rex.Session, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.rpcCalls++
 	return slices.Clone(r.sessions), nil
 }
 
 func (r *fakeRemote) ViewSession(_ context.Context, id rex.SessionID) (rex.SessionView, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.rpcCalls++
 	return r.views[id], nil
 }
 
 func (r *fakeRemote) StartForward(ctx context.Context, session rex.SessionID, _ fspath.Path) (follow.ForwardProc, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.rpcCalls++
 	r.forwardStarts++
 	r.activeForward[session] = ctx
 	context.AfterFunc(ctx, func() {
@@ -186,7 +201,24 @@ func (r *fakeRemote) StartForward(ctx context.Context, session rex.SessionID, _ 
 	return &fakeForwardProc{ctx: ctx, fail: r.failForward}, nil
 }
 
-func (r *fakeRemote) CloseOrphanedForwards(_ context.Context, _ rex.SessionID) error { return nil }
+func (r *fakeRemote) CloseOrphanedForwards(_ context.Context, _ rex.SessionID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rpcCalls++
+	return nil
+}
+
+func (r *fakeRemote) totalRPCCalls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.rpcCalls
+}
+
+func (r *fakeRemote) setOpenEventsErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.openEventsErr = err
+}
 
 func (r *fakeRemote) isForwarding(session rex.SessionID) bool {
 	r.mu.Lock()
@@ -202,23 +234,22 @@ func (r *fakeRemote) probeCounts() (int, int) {
 }
 
 type fakeLocal struct {
-	mu           sync.Mutex
-	status       rex.ServerStatus
-	hostList     rex.HostList
-	hostListErr  error
-	activeStream *fakeEventStream
+	mu            sync.Mutex
+	status        rex.ServerStatus
+	statusErr     error
+	hostList      rex.HostList
+	hostListErr   error
+	openEventsErr error
+	dropProbes    int
+	activeStream  *fakeEventStream
+	statusCalls   int
+	listCalls     int
+	rpcCalls      int
 }
 
-func newFakeLocal(localHostID rex.HostID, dnsName string) *fakeLocal {
+func newFakeLocal(localHostID rex.HostID) *fakeLocal {
 	return &fakeLocal{
-		status: rex.ServerStatus{
-			HostID:    localHostID,
-			Tailscale: &rex.TailscaleStatus{DNSName: dnsName},
-			Listeners: []rex.ListenerStatus{{
-				Endpoint:  "unix:///Users/yuzuru/Library/Application%20Support/rex/server.sock",
-				Addresses: []string{"/Users/yuzuru/Library/Application Support/rex/server.sock"},
-			}},
-		},
+		status: rex.ServerStatus{HostID: localHostID},
 		hostList: rex.HostList{
 			Home: rex.HomeStatus{ThisMachine: true, Reached: true},
 		},
@@ -228,12 +259,19 @@ func newFakeLocal(localHostID rex.HostID, dnsName string) *fakeLocal {
 func (l *fakeLocal) ServerStatus(_ context.Context) (rex.ServerStatus, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.statusCalls++
+	l.rpcCalls++
+	if l.statusErr != nil {
+		return rex.ServerStatus{}, l.statusErr
+	}
 	return l.status, nil
 }
 
 func (l *fakeLocal) ListHosts(_ context.Context) (rex.HostList, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.listCalls++
+	l.rpcCalls++
 	if l.hostListErr != nil {
 		return rex.HostList{}, l.hostListErr
 	}
@@ -243,15 +281,63 @@ func (l *fakeLocal) ListHosts(_ context.Context) (rex.HostList, error) {
 }
 
 func (l *fakeLocal) OpenEvents(ctx context.Context) (follow.EventReader, error) {
+	l.mu.Lock()
+	l.rpcCalls++
+	if l.openEventsErr != nil {
+		err := l.openEventsErr
+		l.mu.Unlock()
+		return nil, err
+	}
 	st := &fakeEventStream{
 		ctx:    ctx,
 		events: make(chan rex.Event, 16),
 		errCh:  make(chan error, 1),
 	}
-	l.mu.Lock()
 	l.activeStream = st
 	l.mu.Unlock()
 	return st, nil
+}
+
+func (l *fakeLocal) SendSubscriptionProbe(_ context.Context, label string) error {
+	l.mu.Lock()
+	l.rpcCalls++
+	if l.dropProbes > 0 {
+		l.dropProbes--
+		l.mu.Unlock()
+		return nil
+	}
+	st := l.activeStream
+	l.mu.Unlock()
+	if st != nil {
+		st.events <- rex.ClientUpserted{
+			Client: rex.ClientInfo{
+				ClientID: "probe",
+				Info:     rex.ClientMeta{Kind: "cli", Label: rex.Device(label)},
+			},
+		}
+	}
+	return nil
+}
+
+func (l *fakeLocal) counts() (int, int, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.statusCalls, l.listCalls, l.rpcCalls
+}
+
+func (l *fakeLocal) setOpenEventsErr(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.openEventsErr = err
+}
+
+func (l *fakeLocal) dropStream() {
+	l.mu.Lock()
+	st := l.activeStream
+	l.mu.Unlock()
+	if st != nil {
+		st.errCh <- rex.ErrStreamEnded
+	}
 }
 
 func (l *fakeLocal) setHosts(entries ...rex.SavedHost) {
@@ -289,7 +375,7 @@ func newHarness(t *testing.T, sharedTOML string) *harness {
 		t.Fatalf("writing shared policy: %v", err)
 	}
 	return &harness{
-		local:        newFakeLocal("host-self", "self-rex.tail43b480.ts.net"),
+		local:        newFakeLocal("host-self"),
 		remotes:      make(map[rex.Host]*fakeRemote),
 		sockets:      make(map[fspath.Path]bool),
 		reloadCh:     make(chan os.Signal, 2),
@@ -385,6 +471,7 @@ account = "yuzuru"
 		lab := newFakeRemote("host-lab", "yuzuru", "Laptop")
 
 		h.remotes["https://colas.tail43b480.ts.net:443"] = colas
+		h.remotes["https://self-rex.tail43b480.ts.net:443"] = selfAlias
 		h.remotes["https://alias-to-self.tail43b480.ts.net:443"] = selfAlias
 		h.remotes["https://shared.tail43b480.ts.net:443"] = sharedAcct
 		h.remotes["https://evil.example.com:443"] = untrusted
@@ -614,7 +701,7 @@ func TestInvalidInitialPolicyFailsFast(t *testing.T) {
 	}
 
 	err := supervisor.Run(t.Context(), supervisor.Env{
-		Local: newFakeLocal("host-self", ""),
+		Local: newFakeLocal("host-self"),
 		NewClient: func(rex.Host) (supervisor.HostClient, error) {
 			return nil, errors.New("unexpected client creation")
 		},

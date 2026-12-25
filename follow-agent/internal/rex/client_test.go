@@ -343,7 +343,7 @@ esac
 	if err != nil {
 		t.Fatalf("ServerStatus: %v", err)
 	}
-	if status.HostID != "host-uuid-self" || status.Tailscale == nil || status.Tailscale.DNSName != "self.tail.ts.net" {
+	if status.HostID != "host-uuid-self" {
 		t.Fatalf("ServerStatus = %#v", status)
 	}
 

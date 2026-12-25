@@ -19,10 +19,14 @@ const (
 
 var errSubscribeTimeout = errors.New("timed out waiting for rex events subscription barrier")
 
-type eventSource interface {
+// EventSource opens an event stream and sends the client-label probe used to
+// prove the server is delivering events on that stream.
+type EventSource interface {
 	OpenEvents(ctx context.Context) (EventReader, error)
 	SendSubscriptionProbe(ctx context.Context, label string) error
 }
+
+type eventSource = EventSource
 
 // EventReader yields decoded Rex events until closed or broken.
 type EventReader interface {
@@ -38,9 +42,16 @@ type feedItem struct {
 // eventFeed is an event stream the server is known to be delivering to.
 type eventFeed struct {
 	items  chan feedItem
+	done   <-chan struct{}
 	stream EventReader
 	stop   context.CancelFunc
 	wg     sync.WaitGroup
+}
+
+// OpenLiveFeed opens an event stream and returns once its subscription is proven
+// live, so a state snapshot taken afterwards cannot miss an intermediate change.
+func OpenLiveFeed(ctx context.Context, source EventSource, logger *slog.Logger) (EventReader, error) {
+	return openLiveFeed(ctx, source, logger)
 }
 
 // openLiveFeed returns once the subscription is proven live, so a snapshot taken
@@ -52,7 +63,12 @@ func openLiveFeed(ctx context.Context, source eventSource, logger *slog.Logger) 
 		stop()
 		return nil, err
 	}
-	feed := &eventFeed{items: make(chan feedItem, 64), stream: stream, stop: stop}
+	feed := &eventFeed{
+		items:  make(chan feedItem, 64),
+		done:   feedCtx.Done(),
+		stream: stream,
+		stop:   stop,
+	}
 	feed.wg.Go(func() { feed.pump(feedCtx) })
 
 	if err := feed.awaitSubscription(feedCtx, source, logger); err != nil {
@@ -60,6 +76,20 @@ func openLiveFeed(ctx context.Context, source eventSource, logger *slog.Logger) 
 		return nil, err
 	}
 	return feed, nil
+}
+
+func (f *eventFeed) Next() (rex.Event, error) {
+	select {
+	case item := <-f.items:
+		return item.ev, item.err
+	case <-f.done:
+		return nil, context.Canceled
+	}
+}
+
+func (f *eventFeed) Close() error {
+	f.close()
+	return nil
 }
 
 func (f *eventFeed) pump(ctx context.Context) {
