@@ -4,8 +4,10 @@
 package supervisor
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -168,6 +170,7 @@ func Run(ctx context.Context, env Env, cfg Config) error {
 		pol:         pol,
 		polFP:       fp,
 		running:     make(map[rex.Host]*activeWorker),
+		skipStates:  make(map[string]hostSkip),
 		scanCh:      make(chan scanResult),
 		wakeCh:      make(chan struct{}, 1),
 		policyCh:    make(chan struct{}, 1),
@@ -199,6 +202,7 @@ type supervisor struct {
 	guard       atomic.Pointer[guardSnapshot]
 
 	running    map[rex.Host]*activeWorker
+	skipStates map[string]hostSkip
 	homeTarget rex.Host
 	homeCancel context.CancelFunc
 
@@ -250,12 +254,12 @@ func (s *supervisor) run(ctx context.Context) {
 		case <-s.cfg.ReloadSignals:
 			policySettle.Stop()
 			s.logger.Info("received reload signal; reloading policy")
-			s.reloadPolicy(runCtx)
+			s.reloadPolicy(runCtx, false)
 		case <-s.policyCh:
 			policySettle.Reset(policySettleDelay)
 		case <-policySettle.C:
 			if s.policyFilesChanged() {
-				s.reloadPolicy(runCtx)
+				s.reloadPolicy(runCtx, true)
 			}
 		case <-s.wakeCh:
 			s.startScan(runCtx)
@@ -294,7 +298,7 @@ func (s *supervisor) notifyPolicyEvent() {
 func (s *supervisor) policyFilesChanged() bool {
 	fp, err := policy.Stat(s.cfg.PolicySources)
 	if err != nil {
-		s.logLoadError("failed to stat policy files; keeping current policy", err)
+		s.logLoadError("failed to stat policy files; keeping current policy", err, true)
 		return false
 	}
 	return !fp.Equal(s.polFP)
@@ -302,10 +306,10 @@ func (s *supervisor) policyFilesChanged() bool {
 
 // reloadPolicy stops forwards that the new policy denies before anything else, so a
 // deny rule works even while the host list cannot be read.
-func (s *supervisor) reloadPolicy(ctx context.Context) {
+func (s *supervisor) reloadPolicy(ctx context.Context, dedupErr bool) {
 	pol, fp, err := policy.Load(s.cfg.PolicySources, s.cfg.Device)
 	if err != nil {
-		s.logLoadError("failed to reload policy; keeping current policy", err)
+		s.logLoadError("failed to reload policy; keeping current policy", err, dedupErr)
 		return
 	}
 	s.lastLoadErr = ""
@@ -317,13 +321,14 @@ func (s *supervisor) reloadPolicy(ctx context.Context) {
 	s.startScan(ctx)
 }
 
-// logLoadError reports each distinct failure once, not on repeated events.
-func (s *supervisor) logLoadError(msg string, err error) {
-	if err.Error() == s.lastLoadErr {
+// logLoadError suppresses repeated identical errors from file events, while always
+// reporting direct SIGHUP failures.
+func (s *supervisor) logLoadError(msg string, err error, dedup bool) {
+	if dedup && err.Error() == s.lastLoadErr {
 		return
 	}
 	s.lastLoadErr = err.Error()
-	s.logger.Error(msg, "err", err) //nolint:sloglint // both callers pass a literal
+	s.logger.Error(msg, "err", err) //nolint:sloglint // callers pass static literals
 }
 
 // startScan begins a scan, abandoning one in flight because its inputs are stale.
@@ -371,12 +376,27 @@ func (s *supervisor) handleScan(ctx context.Context, result scanResult) {
 		}
 	case hostsProbed:
 		if r.from == s.scan {
-			for _, target := range r.targets {
-				s.startWorker(ctx, target)
-			}
-			s.finishScan(ctx, r.pending)
+			s.onProbed(ctx, r)
 		}
 	}
+}
+
+func (s *supervisor) onProbed(ctx context.Context, r hostsProbed) {
+	for _, entry := range r.entries {
+		if entry.target == nil {
+			s.noteSkip(entry.host, entry.skip, entry.err)
+			continue
+		}
+		if s.startWorker(ctx, *entry.target) {
+			delete(s.skipStates, savedHostKey(entry.host))
+		} else {
+			s.noteSkip(entry.host, hostSkip{
+				reason:   skipAlreadyFollowed,
+				endpoint: string(entry.target.endpoint),
+			}, nil)
+		}
+	}
+	s.finishScan(ctx, r.pending)
 }
 
 func (s *supervisor) onListed(ctx context.Context, r hostsListed) {
@@ -411,12 +431,7 @@ func (s *supervisor) onListed(ctx context.Context, r hostsListed) {
 	for _, w := range s.running {
 		covered[w.id.hostID] = struct{}{}
 	}
-	var entries []rex.SavedHost
-	for _, entry := range r.hosts.Hosts {
-		if !s.isCovered(entry.Host, covered) {
-			entries = append(entries, entry.Host)
-		}
-	}
+	entries := s.selectEntriesToProbe(r.hosts.Hosts, covered)
 	p := &prober{
 		env:        s.env,
 		socketStat: s.socketStat,
@@ -426,22 +441,111 @@ func (s *supervisor) onListed(ctx context.Context, r hostsListed) {
 		covered:    covered,
 	}
 	s.wg.Go(func() {
-		targets, pending := p.run(r.from.ctx, entries)
-		s.deliver(r.from.ctx, hostsProbed{from: r.from, targets: targets, pending: pending})
+		probed, pending := p.run(r.from.ctx, entries)
+		s.deliver(r.from.ctx, hostsProbed{from: r.from, entries: probed, pending: pending})
 	})
 }
 
-// isCovered reports whether host is this machine or is already followed.
-func (s *supervisor) isCovered(host rex.SavedHost, covered map[rex.HostID]struct{}) bool {
-	if host.HostID != "" {
-		if _, ok := covered[host.HostID]; ok || host.HostID == s.local.hostID {
-			return true
+func (s *supervisor) selectEntriesToProbe(
+	listed []rex.ListedHostEntry,
+	covered map[rex.HostID]struct{},
+) []rex.SavedHost {
+	present := make(map[string]struct{}, len(listed))
+	var entries []rex.SavedHost
+	for _, item := range listed {
+		host := item.Host
+		key := savedHostKey(host)
+		present[key] = struct{}{}
+		switch {
+		case s.hasRunningEndpoint(host):
+			delete(s.skipStates, key)
+		case host.HostID != "" && host.HostID == s.local.hostID:
+			s.noteSkip(host, hostSkip{
+				reason:   skipThisMachine,
+				endpoint: firstEndpoint(host.Endpoints),
+			}, nil)
+		case host.HostID != "" && hasKey(covered, host.HostID):
+			s.noteSkip(host, hostSkip{
+				reason:   skipAlreadyFollowed,
+				endpoint: firstEndpoint(host.Endpoints),
+			}, nil)
+		default:
+			entries = append(entries, host)
 		}
 	}
+	maps.DeleteFunc(s.skipStates, func(k string, _ hostSkip) bool {
+		_, ok := present[k]
+		return !ok
+	})
+	return entries
+}
+
+func (s *supervisor) hasRunningEndpoint(host rex.SavedHost) bool {
 	return slices.ContainsFunc(host.Endpoints, func(raw string) bool {
 		_, ok := s.running[rex.Host(strings.TrimSpace(raw))]
 		return ok
 	})
+}
+
+func (s *supervisor) noteSkip(host rex.SavedHost, skip hostSkip, err error) {
+	key := savedHostKey(host)
+	if prev, ok := s.skipStates[key]; ok && prev == skip {
+		return
+	}
+	s.skipStates[key] = skip
+
+	displayHost := cmp.Or(skip.endpoint, host.Label, host.ID)
+	attrs := make([]any, 0, 8)
+	if displayHost != "" {
+		attrs = append(attrs, "host", displayHost)
+	}
+	if host.Label != "" {
+		attrs = append(attrs, "label", host.Label)
+	}
+	attrs = append(attrs, "reason", skip.reason.String())
+
+	switch skip.reason {
+	case skipUnreachable:
+		if err != nil {
+			attrs = append(attrs, "err", err)
+		}
+		s.logger.Warn("cannot reach allowed host", attrs...)
+	case skipMissingHostID:
+		s.logger.Warn("skipping saved host", attrs...)
+	case skipUnspecified,
+		skipNoEndpoints,
+		skipDisallowedByPolicy,
+		skipThisMachine,
+		skipAlreadyFollowed,
+		skipMissingUnixSocket:
+		s.logger.Info("skipping saved host", attrs...)
+	default:
+		s.logger.Info("skipping saved host", attrs...)
+	}
+}
+
+func savedHostKey(host rex.SavedHost) string {
+	if host.ID != "" {
+		return "id:" + host.ID
+	}
+	if host.Label != "" {
+		return "label:" + host.Label
+	}
+	return "ep:" + strings.Join(host.Endpoints, "\x00")
+}
+
+func firstEndpoint(endpoints []string) string {
+	for _, raw := range endpoints {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func hasKey[K comparable, V any](m map[K]V, k K) bool {
+	_, ok := m[k]
+	return ok
 }
 
 func (s *supervisor) syncHomeWatcher(ctx context.Context, home rex.HomeStatus) {
@@ -521,10 +625,10 @@ func (s *supervisor) evict(ctx context.Context, ev eviction) {
 }
 
 // startWorker follows target unless a worker already covers its endpoint or server.
-func (s *supervisor) startWorker(ctx context.Context, target verifiedTarget) {
+func (s *supervisor) startWorker(ctx context.Context, target verifiedTarget) bool {
 	for endpoint, w := range s.running {
 		if endpoint == target.endpoint || w.id.hostID == target.id.hostID {
-			return
+			return endpoint == target.endpoint
 		}
 	}
 	hostCtx, cancel := context.WithCancel(ctx)
@@ -544,6 +648,7 @@ func (s *supervisor) startWorker(ctx context.Context, target verifiedTarget) {
 			Logger:      s.cfg.Logger,
 		})
 	})
+	return true
 }
 
 type eventOpener interface {
