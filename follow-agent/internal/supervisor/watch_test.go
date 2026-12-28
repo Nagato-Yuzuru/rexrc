@@ -48,8 +48,9 @@ type logRecord struct {
 }
 
 type logSink struct {
-	mu      sync.Mutex
-	records []logRecord
+	mu       sync.Mutex
+	minLevel slog.Level
+	records  []logRecord
 }
 
 type recordingHandler struct {
@@ -61,7 +62,9 @@ func (s *logSink) handler() slog.Handler {
 	return &recordingHandler{sink: s}
 }
 
-func (h *recordingHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+func (h *recordingHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.sink.minLevel
+}
 
 func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 	attrs := make(map[string]string, len(h.attrs)+r.NumAttrs())
@@ -92,16 +95,32 @@ func (h *recordingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 
 func (h *recordingHandler) WithGroup(_ string) slog.Handler { return h }
 
-func (s *logSink) count(level slog.Level, message, dir string) int {
+func (s *logSink) countAttr(level slog.Level, message, key, val string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int
 	for _, rec := range s.records {
-		if rec.level == level && rec.message == message && rec.attrs["dir"] == dir {
+		if rec.level == level && rec.message == message && (key == "" || rec.attrs[key] == val) {
 			n++
 		}
 	}
 	return n
+}
+
+func (s *logSink) count(level slog.Level, message, dir string) int {
+	return s.countAttr(level, message, "dir", dir)
+}
+
+func (s *logSink) findHostRecords(label string) []logRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []logRecord
+	for _, rec := range s.records {
+		if rec.attrs["label"] == label || rec.attrs["host"] == label {
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 func waitForLogCount(t *testing.T, s *logSink, level slog.Level, message, dir string, want int) {

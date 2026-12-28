@@ -36,10 +36,59 @@ type hostsListed struct {
 	hostsErr  error
 }
 
+type skipReason int
+
+const (
+	skipUnspecified skipReason = iota
+	skipNoEndpoints
+	skipDisallowedByPolicy
+	skipThisMachine
+	skipAlreadyFollowed
+	skipMissingUnixSocket
+	skipMissingHostID
+	skipUnreachable
+)
+
+func (r skipReason) String() string {
+	switch r {
+	case skipUnspecified:
+		return "unspecified"
+	case skipNoEndpoints:
+		return "no_endpoints"
+	case skipDisallowedByPolicy:
+		return "disallowed_by_policy"
+	case skipThisMachine:
+		return "this_machine"
+	case skipAlreadyFollowed:
+		return "already_followed"
+	case skipMissingUnixSocket:
+		return "missing_unix_socket"
+	case skipMissingHostID:
+		return "missing_host_id"
+	case skipUnreachable:
+		return "unreachable"
+	default:
+		return "unknown"
+	}
+}
+
+type hostSkip struct {
+	reason   skipReason
+	endpoint string
+}
+
 type hostsProbed struct {
 	from    *scan
-	targets []verifiedTarget // in saved host order
-	pending bool             // some endpoint may become usable without a host list change
+	entries []probedEntry // in probed host order
+	pending bool          // some endpoint may become usable without a host list change
+}
+
+type probedEntry struct {
+	host    rex.SavedHost
+	target  *verifiedTarget
+	pending bool
+	skip    hostSkip
+	err     error
 }
 
 func (hostsListed) isScanResult() {}
@@ -78,93 +127,152 @@ type prober struct {
 	covered    map[rex.HostID]struct{} // hosts already followed
 }
 
-// probeResult is the zero value when the endpoint is of no use.
-type probeResult struct {
+// endpointProbe is the outcome of checking one endpoint of a saved host.
+type endpointProbe struct {
 	target  *verifiedTarget // set if the server may be followed
 	isLocal bool
 	pending bool
+	skip    hostSkip
+	err     error
 }
 
-func (p *prober) run(ctx context.Context, entries []rex.SavedHost) ([]verifiedTarget, bool) {
-	results := make([]probeResult, len(entries))
+func (p *prober) run(ctx context.Context, entries []rex.SavedHost) ([]probedEntry, bool) {
+	results := make([]probedEntry, len(entries))
 	slots := make(chan struct{}, maxConcurrentProbes)
 	var wg sync.WaitGroup
 	for i, entry := range entries {
 		wg.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			results[i] = p.probeEntry(ctx, entry.Endpoints)
+			results[i] = p.probeEntry(ctx, entry)
 		})
 	}
 	wg.Wait()
 
-	var targets []verifiedTarget
 	var pending bool
 	for _, r := range results {
 		pending = pending || r.pending
-		if r.target != nil {
-			targets = append(targets, *r.target)
-		}
 	}
-	return targets, pending
+	return results, pending
 }
 
-// probeEntry returns the first endpoint that may be followed.
-func (p *prober) probeEntry(ctx context.Context, endpoints []string) probeResult {
+// probeEntry returns the first endpoint that may be followed, or the highest-priority
+// reason why none of the host's endpoints could be followed.
+func (p *prober) probeEntry(ctx context.Context, host rex.SavedHost) probedEntry {
+	var best hostSkip
+	var bestErr error
 	var pending bool
-	for _, raw := range endpoints {
+
+	record := func(candidate hostSkip, err error) {
+		if candidate.reason > best.reason {
+			best = candidate
+			bestErr = err
+		}
+	}
+
+	for _, raw := range host.Endpoints {
 		endpoint := strings.TrimSpace(raw)
-		if endpoint == "" || p.local.isSelfEndpoint(endpoint) || !p.pol.NeedsProbe(endpoint) {
+		if endpoint == "" {
+			continue
+		}
+		if p.local.isSelfEndpoint(endpoint) {
+			return probedEntry{
+				host: host,
+				skip: hostSkip{reason: skipThisMachine, endpoint: endpoint},
+			}
+		}
+		if !p.pol.NeedsProbe(endpoint) {
+			record(hostSkip{reason: skipDisallowedByPolicy, endpoint: endpoint}, nil)
 			continue
 		}
 		if sock, isUnix := policy.UnixSocketPath(endpoint); isUnix && !p.socketStat(sock) {
 			pending = true
+			record(hostSkip{reason: skipMissingUnixSocket, endpoint: endpoint}, nil)
 			continue
 		}
 		r := p.probeEndpoint(ctx, rex.Host(endpoint))
-		pending = pending || r.pending
-		if r.isLocal || r.target != nil {
-			r.pending = pending
-			return r
+		if r.isLocal {
+			return probedEntry{
+				host: host,
+				skip: hostSkip{reason: skipThisMachine, endpoint: endpoint},
+			}
 		}
+		if r.target != nil {
+			return probedEntry{
+				host:   host,
+				target: r.target,
+			}
+		}
+		pending = pending || r.pending
+		record(r.skip, r.err)
 	}
-	return probeResult{pending: pending}
+	if best.reason == skipUnspecified {
+		best = hostSkip{reason: skipNoEndpoints}
+	}
+	return probedEntry{
+		host:    host,
+		pending: pending,
+		skip:    best,
+		err:     bestErr,
+	}
 }
 
-func (p *prober) probeEndpoint(ctx context.Context, endpoint rex.Host) probeResult {
+func (p *prober) probeEndpoint(ctx context.Context, endpoint rex.Host) endpointProbe {
 	addresses := policy.DialAddresses(string(endpoint))
 	if len(addresses) == 0 {
-		return probeResult{}
+		return endpointProbe{
+			skip: hostSkip{reason: skipDisallowedByPolicy, endpoint: string(endpoint)},
+		}
 	}
+	var statusErr, clientErr error
 	for _, address := range addresses {
 		client, err := p.env.NewClient(rex.Host(address))
 		if err != nil {
-			p.logger.Warn("failed to configure client for endpoint", "host", address, "err", err)
-			return probeResult{}
+			if clientErr == nil {
+				clientErr = err
+			}
+			p.logger.Debug("failed to configure client for endpoint", "host", address, "err", err)
+			continue
 		}
 		statusCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		status, err := client.ServerStatus(statusCtx)
 		cancel()
 		if err != nil {
+			statusErr = err
 			p.logger.Debug("candidate server.status probe failed", "host", address, "err", err)
 			continue
 		}
 		return p.judge(ctx, endpoint, client, status.HostID)
 	}
-	return probeResult{pending: true}
+	reachErr := statusErr
+	if reachErr == nil {
+		reachErr = clientErr
+	}
+	return endpointProbe{
+		pending: true,
+		skip:    hostSkip{reason: skipUnreachable, endpoint: string(endpoint)},
+		err:     reachErr,
+	}
 }
 
-func (p *prober) judge(ctx context.Context, endpoint rex.Host, client HostClient, hostID rex.HostID) probeResult {
+func (p *prober) judge(ctx context.Context, endpoint rex.Host, client HostClient, hostID rex.HostID) endpointProbe {
 	if hostID == "" {
 		p.logger.Debug("skipping remote server without host_id", "host", string(endpoint))
-		return probeResult{}
+		return endpointProbe{
+			skip: hostSkip{reason: skipMissingHostID, endpoint: string(endpoint)},
+		}
 	}
 	if hostID == p.local.hostID {
 		p.logger.Debug("excluding local rex server endpoint", "host", string(endpoint))
-		return probeResult{isLocal: true}
+		return endpointProbe{
+			isLocal: true,
+			skip:    hostSkip{reason: skipThisMachine, endpoint: string(endpoint)},
+		}
 	}
 	if _, dup := p.covered[hostID]; dup {
-		return probeResult{}
+		return endpointProbe{
+			skip: hostSkip{reason: skipAlreadyFollowed, endpoint: string(endpoint)},
+		}
 	}
 
 	id := identity{hostID: hostID}
@@ -174,12 +282,18 @@ func (p *prober) judge(ctx context.Context, endpoint rex.Host, client HostClient
 		account, err := client.ServerAccount(callCtx)
 		if err != nil {
 			p.logger.Debug("candidate server.whoami probe failed", "host", string(endpoint), "err", err)
-			return probeResult{pending: true}
+			return endpointProbe{
+				pending: true,
+				skip:    hostSkip{reason: skipUnreachable, endpoint: string(endpoint)},
+				err:     err,
+			}
 		}
 		id.account, id.accountKnown = account, true
 	}
 	if !p.pol.Allows(id.target(endpoint)) {
-		return probeResult{}
+		return endpointProbe{
+			skip: hostSkip{reason: skipDisallowedByPolicy, endpoint: string(endpoint)},
+		}
 	}
-	return probeResult{target: &verifiedTarget{endpoint: endpoint, id: id, client: client}}
+	return endpointProbe{target: &verifiedTarget{endpoint: endpoint, id: id, client: client}}
 }

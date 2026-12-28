@@ -277,6 +277,7 @@ type harness struct {
 	policyEvents chan struct{}
 	sharedPath   fspath.Path
 	localPath    fspath.Path
+	logs         *logSink
 }
 
 func newHarness(t *testing.T, sharedTOML string) *harness {
@@ -295,6 +296,7 @@ func newHarness(t *testing.T, sharedTOML string) *harness {
 		policyEvents: make(chan struct{}, 8),
 		sharedPath:   sharedPath,
 		localPath:    localPath,
+		logs:         &logSink{},
 	}
 }
 
@@ -348,7 +350,7 @@ func (h *harness) start(t *testing.T) {
 			{Path: h.localPath, Optional: true},
 		},
 		ReloadSignals: h.reloadCh,
-		Logger:        slog.New(slog.DiscardHandler),
+		Logger:        slog.New(h.logs.handler()),
 	}
 	go func() {
 		done <- supervisor.Run(ctx, env, cfg)
@@ -625,4 +627,145 @@ func TestInvalidInitialPolicyFailsFast(t *testing.T) {
 	if !errors.Is(err, policy.ErrInvalidConfig) {
 		t.Fatalf("Run error = %v, want errors.Is(_, policy.ErrInvalidConfig)", err)
 	}
+}
+
+func TestLogsWhySavedHostsAreNotFollowedAndWarnsOnTransitions(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, `
+[[allow]]
+endpoint = "*.tail43b480.ts.net"
+account = "yuzuru"
+
+[[allow]]
+endpoint = "unix:///tmp/tunnel.sock"
+`)
+		selfAlias := newFakeRemote("host-self", "yuzuru", "Laptop")
+		wrongAcct := newFakeRemote("host-shared", "rex", "Laptop")
+		noHostID := newFakeRemote("", "yuzuru", "Laptop")
+		offline := newFakeRemote("host-offline", "yuzuru", "Laptop")
+		offline.statusErr = errors.New("connection refused")
+		whoamiFail := newFakeRemote("host-whoami", "yuzuru", "Laptop")
+		whoamiFail.accountErr = errors.New("whoami timeout")
+
+		h.remotes["https://self-rex.tail43b480.ts.net:443"] = selfAlias
+		h.remotes["https://alias.tail43b480.ts.net:443"] = selfAlias
+		h.remotes["https://shared.tail43b480.ts.net:443"] = wrongAcct
+		h.remotes["https://noid.tail43b480.ts.net:443"] = noHostID
+		h.remotes["https://offline.tail43b480.ts.net:443"] = offline
+		h.remotes["https://whoami.tail43b480.ts.net:443"] = whoamiFail
+
+		h.local.setHosts(
+			rex.SavedHost{Label: "self-direct", Endpoints: []string{"self-rex.tail43b480.ts.net"}},
+			rex.SavedHost{Label: "self-alias", Endpoints: []string{"alias.tail43b480.ts.net"}},
+			rex.SavedHost{Label: "outside", Endpoints: []string{"evil.example.com"}},
+			rex.SavedHost{Label: "shared", Endpoints: []string{"shared.tail43b480.ts.net"}},
+			rex.SavedHost{Label: "tunnel", Endpoints: []string{"unix:///tmp/tunnel.sock"}},
+			rex.SavedHost{Label: "noid", Endpoints: []string{"noid.tail43b480.ts.net"}},
+			rex.SavedHost{Label: "offline", Endpoints: []string{"offline.tail43b480.ts.net"}},
+			rex.SavedHost{Label: "whoami", Endpoints: []string{"whoami.tail43b480.ts.net"}},
+		)
+
+		h.start(t)
+		synctest.Wait()
+
+		wantOnce := []struct {
+			label   string
+			level   slog.Level
+			message string
+			reason  string
+		}{
+			{label: "self-direct", level: slog.LevelInfo, message: "skipping saved host", reason: "this_machine"},
+			{label: "self-alias", level: slog.LevelInfo, message: "skipping saved host", reason: "this_machine"},
+			{label: "outside", level: slog.LevelInfo, message: "skipping saved host", reason: "disallowed_by_policy"},
+			{label: "shared", level: slog.LevelInfo, message: "skipping saved host", reason: "disallowed_by_policy"},
+			{label: "tunnel", level: slog.LevelInfo, message: "skipping saved host", reason: "missing_unix_socket"},
+			{label: "noid", level: slog.LevelWarn, message: "skipping saved host", reason: "missing_host_id"},
+			{label: "offline", level: slog.LevelWarn, message: "cannot reach allowed host", reason: "unreachable"},
+			{label: "whoami", level: slog.LevelWarn, message: "cannot reach allowed host", reason: "unreachable"},
+		}
+		for _, tc := range wantOnce {
+			recs := h.logs.findHostRecords(tc.label)
+			if len(recs) != 1 {
+				t.Fatalf("initial logs for %s = %#v, want 1 record", tc.label, recs)
+			}
+			got := recs[0]
+			if got.level != tc.level || got.message != tc.message || got.attrs["reason"] != tc.reason {
+				t.Fatalf("log for %s = %#v, want level=%s msg=%q reason=%q", tc.label, got, tc.level, tc.message, tc.reason)
+			}
+		}
+
+		// Retrying while the hosts stay in the same state does not repeat any warning or skip notice.
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		for _, tc := range wantOnce {
+			if recs := h.logs.findHostRecords(tc.label); len(recs) != 1 {
+				t.Fatalf("after retries, logs for %s = %d, want 1", tc.label, len(recs))
+			}
+		}
+
+		// Once offline recovers and later drops offline again, the new unreachable transition logs again.
+		offline.setStatusErr(nil)
+		time.Sleep(20 * time.Second)
+		requireForwarding(t, offline, true, "offline host recovered")
+
+		offline.setStatusErr(errors.New("network down"))
+		offline.dropStream()
+		time.Sleep(20 * time.Second)
+		requireForwarding(t, offline, false, "offline host dropped again")
+
+		if got := h.logs.countAttr(slog.LevelWarn, "cannot reach allowed host", "label", "offline"); got != 2 {
+			t.Fatalf("unreachable warning count for offline after recovery+drop = %d, want 2", got)
+		}
+	})
+}
+
+func TestSIGHUPAlwaysLogsRepeatedBrokenPolicyWhileWatcherDeduplicates(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, allowTailnet)
+		h.start(t)
+		synctest.Wait()
+
+		const errMsg = "failed to reload policy; keeping current policy"
+
+		// File watcher sees a broken file twice (e.g. second touch with new mtime, same syntax error).
+		h.writePolicy(t, h.localPath, "[[allow\n")
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelError, errMsg, "", ""); got != 1 {
+			t.Fatalf("watcher error logs after first broken save = %d, want 1", got)
+		}
+
+		h.writePolicy(t, h.localPath, "[[allow\n")
+		time.Sleep(300 * time.Millisecond)
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelError, errMsg, "", ""); got != 1 {
+			t.Fatalf("watcher error logs after repeated identical broken save = %d, want 1", got)
+		}
+
+		// Two SIGHUPs hitting that same broken policy must each report the failure.
+		h.reloadCh <- syscall.SIGHUP
+		synctest.Wait()
+		h.reloadCh <- syscall.SIGHUP
+		synctest.Wait()
+
+		if got := h.logs.countAttr(slog.LevelError, errMsg, "", ""); got != 3 {
+			t.Fatalf("total error logs after 1 watcher + 2 SIGHUPs = %d, want 3 (2 from SIGHUP)", got)
+		}
+
+		// Fixing the file and sending two SIGHUPs reports both reloads even without further edits.
+		if err := os.WriteFile(h.localPath.String(), []byte("# fixed\n"), 0o600); err != nil {
+			t.Fatalf("writing fixed local policy: %v", err)
+		}
+		h.reloadCh <- syscall.SIGHUP
+		synctest.Wait()
+		h.reloadCh <- syscall.SIGHUP
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelInfo, "reloaded policy", "", ""); got != 2 {
+			t.Fatalf("reloaded policy logs after 2 valid SIGHUPs = %d, want 2", got)
+		}
+	})
 }

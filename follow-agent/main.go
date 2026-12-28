@@ -27,6 +27,8 @@ const scutilTimeout = 5 * time.Second
 
 var (
 	errMissingAgent     = errors.New("--agent SOCKET is required")
+	errInvalidFlag      = errors.New("invalid CLI flag")
+	errUnexpectedArgs   = errors.New("unexpected positional arguments")
 	errDetectDevice     = errors.New("cannot determine local device name")
 	errResolveConfigDir = errors.New("cannot determine rex config directory")
 )
@@ -36,6 +38,24 @@ type cliOptions struct {
 	device      rex.Device
 	rexBinary   fspath.Path
 	configs     []fspath.Path
+	logLevel    slog.Level
+}
+
+type pathFlag struct {
+	path fspath.Path
+}
+
+func (p *pathFlag) String() string {
+	return p.path.String()
+}
+
+func (p *pathFlag) Set(value string) error {
+	parsed, ok := fspath.Parse(value)
+	if !ok {
+		return fspath.ErrEmptyPath
+	}
+	p.path = parsed
+	return nil
 }
 
 type pathListFlag []fspath.Path
@@ -50,7 +70,10 @@ func (p *pathListFlag) String() string {
 
 func (p *pathListFlag) Set(value string) error {
 	parsed, ok := fspath.Parse(value)
-	if ok && !slices.Contains(*p, parsed) {
+	if !ok {
+		return fspath.ErrEmptyPath
+	}
+	if !slices.Contains(*p, parsed) {
 		*p = append(*p, parsed)
 	}
 	return nil
@@ -60,29 +83,36 @@ func parseFlags(args []string, errOut io.Writer) (cliOptions, error) {
 	fs := flag.NewFlagSet("follow-agent", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 
-	var agentRaw string
+	var agent pathFlag
 	var device string
-	var rexRaw string
+	var rexBin pathFlag
 	var configs pathListFlag
+	logLevel := slog.LevelInfo
 
-	fs.StringVar(&agentRaw, "agent", "", "local SSH agent Unix socket path to forward (required)")
+	fs.Var(&agent, "agent", "local SSH agent Unix socket path to forward (required)")
 	fs.Var(&configs, "config", "TOML policy file path (repeatable; defaults to follow-agent.toml + follow-agent.local.toml in Rex config dir)")
 	fs.StringVar(&device, "device", "", "Rex app device label (defaults to macOS ComputerName)")
-	fs.StringVar(&rexRaw, "rex", "", "path to rex CLI executable")
+	fs.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum log level (debug, info, warn, error)")
+	fs.Var(&rexBin, "rex", "path to rex CLI executable")
 
 	if err := fs.Parse(args); err != nil {
-		return cliOptions{}, err
+		if errors.Is(err, flag.ErrHelp) {
+			return cliOptions{}, err
+		}
+		return cliOptions{}, fmt.Errorf("%w: %v", errInvalidFlag, err)
 	}
-	agentSocket, ok := fspath.Parse(agentRaw)
-	if !ok {
+	if fs.NArg() > 0 {
+		return cliOptions{}, fmt.Errorf("unexpected argument %q: %w", fs.Arg(0), errUnexpectedArgs)
+	}
+	if agent.path.IsZero() {
 		return cliOptions{}, errMissingAgent
 	}
-	rexBinary, _ := fspath.Parse(rexRaw)
 	return cliOptions{
-		agentSocket: agentSocket,
+		agentSocket: agent.path,
 		device:      rex.Device(strings.TrimSpace(device)),
-		rexBinary:   rexBinary,
+		rexBinary:   rexBin.path,
 		configs:     configs,
+		logLevel:    logLevel,
 	}, nil
 }
 
@@ -149,10 +179,20 @@ func (c followClient) StartForward(ctx context.Context, session rex.SessionID, a
 	return c.Client.StartForward(ctx, session, agentSocket)
 }
 
-func run(ctx context.Context, args []string, reloadSignals <-chan os.Signal, logger *slog.Logger, errOut io.Writer) error {
+func run(
+	ctx context.Context,
+	args []string,
+	reloadSignals <-chan os.Signal,
+	logger *slog.Logger,
+	logLevel *slog.LevelVar,
+	errOut io.Writer,
+) error {
 	opts, err := parseFlags(args, errOut)
 	if err != nil {
 		return err
+	}
+	if logLevel != nil {
+		logLevel.Set(opts.logLevel)
 	}
 	sources, err := resolvePolicySources(opts.configs)
 	if err != nil {
@@ -211,7 +251,8 @@ func run(ctx context.Context, args []string, reloadSignals <-chan os.Signal, log
 }
 
 func main() {
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	var logLevel slog.LevelVar
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: &logLevel}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -219,7 +260,7 @@ func main() {
 	signal.Notify(reloadCh, syscall.SIGHUP)
 	defer signal.Stop(reloadCh)
 
-	if err := run(ctx, os.Args[1:], reloadCh, logger, os.Stderr); err != nil {
+	if err := run(ctx, os.Args[1:], reloadCh, logger, &logLevel, os.Stderr); err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
 			logger.Error("follow-agent exited with error", "err", err)
 			os.Exit(1)
