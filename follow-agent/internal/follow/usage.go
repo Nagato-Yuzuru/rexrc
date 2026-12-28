@@ -17,9 +17,11 @@ type usage struct {
 }
 
 type sessionUsage struct {
-	owners    map[rex.BlockID]rex.ClientID // owned blocks only
-	latest    rex.Device                   // the last device whose app became an owner
-	inspected bool
+	owners     map[rex.BlockID]rex.ClientID // owned blocks only
+	latest     rex.Device                   // the last device whose app became an owner
+	eventGen   uint64
+	liveLatest bool
+	inspected  bool
 }
 
 func newUsage(clients []rex.ClientInfo) *usage {
@@ -33,17 +35,27 @@ func newUsage(clients []rex.ClientInfo) *usage {
 	return u
 }
 
-// load sets a session's state from a snapshot. A snapshot does not say who claimed a
-// block last, so the focused block's owner stands in.
+// register records a session known to exist on the server before its layout is inspected,
+// so a subsequent SessionDestroyed event can remove it and cancel pending inspection retries.
+func (u *usage) register(id rex.SessionID) {
+	u.session(id)
+}
+
+// load sets a session's block owners from a snapshot. A snapshot does not say who
+// claimed a block last, so the focused block's owner seeds latest unless a live app
+// ownership event has already established it.
 func (u *usage) load(id rex.SessionID, view rex.SessionView) {
 	session := u.session(id)
+	clear(session.owners)
 	for block := range view.Blocks() {
 		if block.Owner != "" {
 			session.owners[block.BlockID] = block.Owner
 		}
 	}
-	if focused, ok := view.FocusedOwner(); ok {
-		session.latest = u.apps[focused]
+	if !session.liveLatest {
+		if focused, ok := view.FocusedOwner(); ok {
+			session.latest = u.apps[focused]
+		}
 	}
 	session.inspected = true
 }
@@ -51,6 +63,19 @@ func (u *usage) load(id rex.SessionID, view rex.SessionView) {
 func (u *usage) isInspected(id rex.SessionID) bool {
 	session, ok := u.sessions[id]
 	return ok && session.inspected
+}
+
+func (u *usage) eventGenOf(id rex.SessionID) (uint64, bool) {
+	session, ok := u.sessions[id]
+	if !ok || session.inspected {
+		return 0, false
+	}
+	return session.eventGen, true
+}
+
+func (u *usage) deviceOf(client rex.ClientID) (rex.Device, bool) {
+	device, ok := u.apps[client]
+	return device, ok
 }
 
 func (u *usage) hasOtherApp(self rex.Device) bool {
@@ -67,6 +92,7 @@ func (u *usage) apply(ev rex.Event) []rex.SessionID {
 	switch e := ev.(type) {
 	case rex.BlockOwnerChanged:
 		session := u.session(e.SessionID)
+		session.eventGen++
 		if e.Owner == "" {
 			delete(session.owners, e.BlockID)
 			return []rex.SessionID{e.SessionID}
@@ -74,10 +100,13 @@ func (u *usage) apply(ev rex.Event) []rex.SessionID {
 		session.owners[e.BlockID] = e.Owner
 		if device, isApp := u.apps[e.Owner]; isApp {
 			session.latest = device
+			session.liveLatest = true
 		}
 		return []rex.SessionID{e.SessionID}
 	case rex.BlockClosed:
-		delete(u.session(e.SessionID).owners, e.BlockID)
+		session := u.session(e.SessionID)
+		session.eventGen++
+		delete(session.owners, e.BlockID)
 		return []rex.SessionID{e.SessionID}
 	case rex.SessionDestroyed:
 		delete(u.sessions, e.SessionID)
