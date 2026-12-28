@@ -93,8 +93,10 @@ type fakeHostClient struct {
 	listClientsErr    error
 	listSessionsErr   error
 	viewErrs          map[rex.SessionID]error
+	viewCounts        map[rex.SessionID]int
 	onViewSession     func(rex.SessionID)
 	startErr          error
+	startDelays       map[rex.SessionID]time.Duration
 	nextStopErr       error
 	holdNextStop      chan struct{}
 	holdOrphanCleanup chan struct{}
@@ -106,10 +108,12 @@ type fakeHostClient struct {
 
 func newFakeHostClient() *fakeHostClient {
 	return &fakeHostClient{
-		views:    make(map[rex.SessionID]rex.SessionView),
-		viewErrs: make(map[rex.SessionID]error),
-		streams:  make(chan *fakeStream, 8),
-		active:   make(map[rex.SessionID]*fakeForward),
+		views:       make(map[rex.SessionID]rex.SessionView),
+		viewErrs:    make(map[rex.SessionID]error),
+		viewCounts:  make(map[rex.SessionID]int),
+		startDelays: make(map[rex.SessionID]time.Duration),
+		streams:     make(chan *fakeStream, 8),
+		active:      make(map[rex.SessionID]*fakeForward),
 	}
 }
 
@@ -183,13 +187,16 @@ func (f *fakeHostClient) ListSessions(_ context.Context) ([]rex.Session, error) 
 
 func (f *fakeHostClient) ViewSession(_ context.Context, id rex.SessionID) (rex.SessionView, error) {
 	f.mu.Lock()
+	f.viewCounts[id]++
 	onView := f.onViewSession
-	err := f.viewErrs[id]
-	view := f.views[id]
 	f.mu.Unlock()
 	if onView != nil {
 		onView(id)
 	}
+	f.mu.Lock()
+	err := f.viewErrs[id]
+	view := f.views[id]
+	f.mu.Unlock()
 	if err != nil {
 		return rex.SessionView{}, err
 	}
@@ -198,7 +205,22 @@ func (f *fakeHostClient) ViewSession(_ context.Context, id rex.SessionID) (rex.S
 
 func (f *fakeHostClient) StartForward(ctx context.Context, session rex.SessionID, agentSocket fspath.Path) (ForwardProc, error) {
 	f.mu.Lock()
+	delay := f.startDelays[session]
+	f.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if f.startErr != nil {
 		err := f.startErr
@@ -315,6 +337,28 @@ func (f *fakeHostClient) snapshotAttempts() []forwardAttempt {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.attempts)
+}
+
+func (f *fakeHostClient) setStartErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startErr = err
+}
+
+func (f *fakeHostClient) setStartDelay(session rex.SessionID, d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d <= 0 {
+		delete(f.startDelays, session)
+		return
+	}
+	f.startDelays[session] = d
+}
+
+func (f *fakeHostClient) viewCallCount(session rex.SessionID) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.viewCounts[session]
 }
 
 func (f *fakeHostClient) snapshotClosedForwards() []closedForward {
@@ -887,5 +931,350 @@ func TestForwardCooldownIgnoresUnchangedClientUpserts(t *testing.T) {
 			t.Fatalf("ownership event did not cut cooldown short: attempts = %d, want 2", got)
 		}
 		assertForwarding(t, fake, "s1", true)
+	})
+}
+
+func TestStartupViewSessionRetryBackoffAndDeferredCleanup(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{
+			appClient("c-laptop", "Laptop"),
+			appClient("c-studio", "Studio"),
+		}
+		fake.sessions = []rex.Session{
+			{SessionID: "s-broken"},
+			{SessionID: "s-destroyed"},
+		}
+		fake.setSinglePaneView("s-broken", "c-laptop")
+		fake.viewErrs["s-broken"] = errors.New("temporary inspect failure")
+		fake.viewErrs["s-destroyed"] = errors.New("temporary inspect failure")
+		fake.sshForwards = []rex.SSHAgentForward{
+			{SessionID: "s-broken", BlockID: "b-deferred-away", State: rex.ForwardStateAway},
+		}
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s-broken", false)
+		if closed := fake.snapshotClosedForwards(); len(closed) != 0 {
+			t.Fatalf("initial closedForwards = %v, want deferred empty", closed)
+		}
+
+		// Destroying s-destroyed cancels its pending ViewSession retry.
+		time.Sleep(200 * time.Millisecond)
+		stream.events <- rex.SessionDestroyed{SessionID: "s-destroyed"}
+		synctest.Wait()
+
+		// First retry for s-broken at 1s still fails; clear error so the 2s retry (at t=3s) succeeds.
+		time.Sleep(800 * time.Millisecond)
+		synctest.Wait()
+		if got := fake.viewCallCount("s-broken"); got != 2 {
+			t.Fatalf("s-broken ViewSession calls at 1s = %d, want 2", got)
+		}
+		assertForwarding(t, fake, "s-broken", false)
+
+		fake.mu.Lock()
+		delete(fake.viewErrs, "s-broken")
+		fake.mu.Unlock()
+
+		time.Sleep(2*time.Second - time.Nanosecond)
+		synctest.Wait()
+		assertForwarding(t, fake, "s-broken", false)
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		assertForwarding(t, fake, "s-broken", true)
+
+		wantClosed := []closedForward{{session: "s-broken", block: "b-deferred-away"}}
+		if closed := fake.snapshotClosedForwards(); !slices.Equal(closed, wantClosed) {
+			t.Fatalf("deferred closedForwards = %v, want %v", closed, wantClosed)
+		}
+
+		// Confirm s-destroyed never retried ViewSession after SessionDestroyed.
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if got := fake.viewCallCount("s-destroyed"); got != 1 {
+			t.Fatalf("s-destroyed ViewSession calls = %d, want only the 1 startup call", got)
+		}
+	})
+}
+
+func TestStartupViewSessionRetryDoesNotClobberConcurrentEvent(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{
+			appClient("c-laptop", "Laptop"),
+			appClient("c-studio", "Studio"),
+		}
+		fake.sessions = []rex.Session{{SessionID: "s-race"}}
+		fake.viewErrs["s-race"] = errors.New("startup timeout")
+		// Stale pre-event view: only Studio owns focused b1 (b2 not yet claimed by Laptop).
+		fake.views["s-race"] = rex.SessionView{
+			SessionID:      "s-race",
+			ActiveWindowID: "w1",
+			Windows: []rex.Window{{
+				WindowID:       "w1",
+				FocusedBlockID: "b1",
+				Layers:         []rex.Layer{{Blocks: []rex.Block{{BlockID: "b1", Owner: "c-studio"}}}},
+			}},
+		}
+
+		inFlight := make(chan struct{})
+		releaseStaleView := make(chan struct{})
+		fake.onViewSession = func(id rex.SessionID) {
+			if id == "s-race" && fake.viewCallCount("s-race") == 2 {
+				close(inFlight)
+				<-releaseStaleView
+			}
+		}
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+
+		fake.mu.Lock()
+		delete(fake.viewErrs, "s-race")
+		fake.mu.Unlock()
+
+		// At t=1s retry #1 starts and blocks inside ViewSession with the pre-event snapshot ready.
+		time.Sleep(time.Second)
+		<-inFlight
+
+		// While retry #1 is in flight, Laptop claims b2 live; server view updates to include b2
+		// while b1 (owned by Studio) remains the window's FocusedBlockID.
+		fake.mu.Lock()
+		fake.views["s-race"] = rex.SessionView{
+			SessionID:      "s-race",
+			ActiveWindowID: "w1",
+			Windows: []rex.Window{{
+				WindowID:       "w1",
+				FocusedBlockID: "b1",
+				Layers: []rex.Layer{{Blocks: []rex.Block{
+					{BlockID: "b1", Owner: "c-studio"},
+					{BlockID: "b2", Owner: "c-laptop"},
+				}}},
+			}},
+		}
+		fake.mu.Unlock()
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s-race", BlockID: "b2", Owner: "c-laptop"}
+		synctest.Wait()
+		assertForwarding(t, fake, "s-race", true)
+
+		// Now let the stale pre-event ViewSession return: eventGen mismatch must discard it,
+		// re-query immediately (call #3), and preserve Laptop's live claim over FocusedBlockID b1.
+		close(releaseStaleView)
+		synctest.Wait()
+
+		if got := fake.viewCallCount("s-race"); got != 3 {
+			t.Fatalf("s-race ViewSession calls = %d, want 3 (startup + stale-gen discard + immediate re-query)", got)
+		}
+		assertForwarding(t, fake, "s-race", true)
+
+		// Closing b2 transfers usage to Studio, proving b1 from re-queried ViewSession was merged into owners.
+		stream.events <- rex.BlockClosed{SessionID: "s-race", BlockID: "b2"}
+		synctest.Wait()
+		assertForwarding(t, fake, "s-race", false)
+	})
+}
+
+func TestSlowForwardStartDoesNotDelayOtherSessions(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{
+			appClient("c-laptop", "Laptop"),
+			appClient("c-studio", "Studio"),
+		}
+		fake.sessions = []rex.Session{
+			{SessionID: "s-slow"},
+			{SessionID: "s-fast"},
+			{SessionID: "s-cancel"},
+		}
+		fake.setSinglePaneView("s-slow", "c-studio")
+		fake.setSinglePaneView("s-fast", "c-laptop")
+		fake.setSinglePaneView("s-cancel", "c-studio")
+		fake.setStartDelay("s-slow", 10*time.Second)
+		fake.setStartDelay("s-cancel", 10*time.Second)
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s-fast", true)
+		assertForwarding(t, fake, "s-slow", false)
+
+		// Laptop claims s-slow and s-cancel (both take 10s in StartForward), then 50ms later
+		// Studio takes s-fast and s-cancel. Both releases must happen immediately at 50ms!
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s-slow", BlockID: "b1", Owner: "c-laptop"}
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s-cancel", BlockID: "b1", Owner: "c-laptop"}
+		synctest.Wait()
+
+		time.Sleep(50 * time.Millisecond)
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s-fast", BlockID: "b1", Owner: "c-studio"}
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s-cancel", BlockID: "b1", Owner: "c-studio"}
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s-fast", false)
+		assertForwarding(t, fake, "s-slow", false)
+		assertForwarding(t, fake, "s-cancel", false)
+
+		// After the remaining 9.95s elapses, s-slow finishes starting while s-cancel stays released.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		assertForwarding(t, fake, "s-slow", true)
+		assertForwarding(t, fake, "s-cancel", false)
+	})
+}
+
+func TestCleanExitRestartsWhenNoActiveForwardRemains(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{appClient("c-laptop", "Laptop")}
+		fake.sessions = []rex.Session{{SessionID: "s1"}}
+		fake.setSinglePaneView("s1", "c-laptop")
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+		assertForwarding(t, fake, "s1", true)
+
+		first := fake.snapshotAttempts()[0]
+		first.proc.exit <- nil
+		stream.events <- rex.BlockClosed{SessionID: "s1", BlockID: first.proc.blockID}
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s1", false)
+		if got := len(fake.snapshotAttempts()); got != 1 {
+			t.Fatalf("attempts before exitRecheckDelay = %d, want 1", got)
+		}
+
+		time.Sleep(exitRecheckDelay)
+		synctest.Wait()
+		assertForwarding(t, fake, "s1", true)
+		if got := len(fake.snapshotAttempts()); got != 2 {
+			t.Fatalf("attempts after recheck = %d, want 2", got)
+		}
+	})
+}
+
+func TestCleanExitYieldsToActiveManualForwardAndResumesOnClose(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{appClient("c-laptop", "Laptop")}
+		fake.sessions = []rex.Session{{SessionID: "s1"}}
+		fake.views["s1"] = rex.SessionView{
+			SessionID:      "s1",
+			ActiveWindowID: "w1",
+			Windows: []rex.Window{{
+				WindowID:       "w1",
+				FocusedBlockID: "b1",
+				Layers: []rex.Layer{{Blocks: []rex.Block{
+					{BlockID: "b1", Owner: "c-laptop"},
+					{BlockID: "b2", Owner: "c-laptop"},
+				}}},
+			}},
+		}
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+		assertForwarding(t, fake, "s1", true)
+
+		// Manual `rex forward ssh-agent` takes over on s1, causing our forward to exit 0
+		// and the server to emit BlockClosed for our replaced tunnel block.
+		first := fake.snapshotAttempts()[0]
+		fake.mu.Lock()
+		fake.sshForwards = []rex.SSHAgentForward{
+			{SessionID: "s1", BlockID: "b-manual", State: rex.ForwardStateActive},
+		}
+		fake.mu.Unlock()
+
+		first.proc.exit <- nil
+		stream.events <- rex.BlockClosed{SessionID: "s1", BlockID: first.proc.blockID}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s1", false)
+		if got := len(fake.snapshotAttempts()); got != 1 {
+			t.Fatalf("attempts while manual forward active = %d, want 1", got)
+		}
+
+		// Closing an unrelated split pane b2 in s1 must not kill the manual forward.
+		stream.events <- rex.BlockClosed{SessionID: "s1", BlockID: "b2"}
+		synctest.Wait()
+		if got := len(fake.snapshotAttempts()); got != 1 {
+			t.Fatalf("unrelated BlockClosed triggered forward start: attempts = %d, want 1", got)
+		}
+
+		// Re-focusing b1 on Laptop rechecks ListSSHAgentForwards and keeps manual priority while active.
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s1", BlockID: "b1", Owner: "c-laptop"}
+		synctest.Wait()
+		if got := len(fake.snapshotAttempts()); got != 1 {
+			t.Fatalf("focus claim while manual forward active started forward: attempts = %d, want 1", got)
+		}
+
+		// User stops manual `rex forward ssh-agent` (Ctrl-C emits BlockClosed for b-manual).
+		fake.mu.Lock()
+		fake.sshForwards = nil
+		fake.mu.Unlock()
+		stream.events <- rex.BlockClosed{SessionID: "s1", BlockID: "b-manual"}
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s1", true)
+		if got := len(fake.snapshotAttempts()); got != 2 {
+			t.Fatalf("attempts after manual forward closed = %d, want 2", got)
+		}
+	})
+}
+
+func TestYieldedForwardRecoversOnFocusClaimAfterSilentDeath(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fake := newFakeHostClient()
+		fake.clients = []rex.ClientInfo{appClient("c-laptop", "Laptop")}
+		fake.sessions = []rex.Session{{SessionID: "s1"}}
+		fake.setSinglePaneView("s1", "c-laptop")
+
+		startTestHost(t, fake)
+		stream := <-fake.streams
+		synctest.Wait()
+
+		first := fake.snapshotAttempts()[0]
+		fake.mu.Lock()
+		fake.sshForwards = []rex.SSHAgentForward{
+			{SessionID: "s1", BlockID: "b-manual", State: rex.ForwardStateActive},
+		}
+		fake.mu.Unlock()
+
+		first.proc.exit <- nil
+		time.Sleep(exitRecheckDelay)
+		synctest.Wait()
+		assertForwarding(t, fake, "s1", false)
+
+		// Manual forward is SIGKILLed (transitions to away without emitting BlockClosed).
+		fake.mu.Lock()
+		fake.sshForwards = []rex.SSHAgentForward{
+			{SessionID: "s1", BlockID: "b-manual", State: rex.ForwardStateAway},
+		}
+		fake.mu.Unlock()
+
+		stream.events <- rex.BlockOwnerChanged{SessionID: "s1", BlockID: "b1", Owner: "c-laptop"}
+		synctest.Wait()
+
+		assertForwarding(t, fake, "s1", true)
+		if got := len(fake.snapshotAttempts()); got != 2 {
+			t.Fatalf("attempts after dead yielded forward recheck = %d, want 2", got)
+		}
 	})
 }

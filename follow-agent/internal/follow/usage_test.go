@@ -224,3 +224,59 @@ func TestUsageFollowsRecordedDeviceSwitch(t *testing.T) {
 		wantTrackedUser(t, u, active, step.want)
 	}
 }
+
+func TestUsageDeferredLoadPreservesLiveLatestAndTracksEventGen(t *testing.T) {
+	t.Parallel()
+
+	u := newUsage(testClients())
+	u.register("s1")
+	if u.isInspected("s1") {
+		t.Fatal("registered session marked inspected before load")
+	}
+	if gen, ok := u.eventGenOf("s1"); !ok || gen != 0 {
+		t.Fatalf("initial eventGenOf = (%d, %v), want (0, true)", gen, ok)
+	}
+
+	// Laptop claims b2 live while initial ViewSession is still pending.
+	u.apply(owned("b2", "laptop"))
+	if gen, ok := u.eventGenOf("s1"); !ok || gen != 1 {
+		t.Fatalf("eventGenOf after BlockOwnerChanged = (%d, %v), want (1, true)", gen, ok)
+	}
+	u.apply(closed("b-temp"))
+	if gen, ok := u.eventGenOf("s1"); !ok || gen != 2 {
+		t.Fatalf("eventGenOf after BlockClosed = (%d, %v), want (2, true)", gen, ok)
+	}
+
+	// Snapshot reports Studio owning the focused block b1 and Laptop owning b2.
+	// Because Laptop claimed b2 live, Laptop stays the active user while b1 is still recorded.
+	u.load("s1", rex.SessionView{
+		SessionID:      "s1",
+		ActiveWindowID: "w1",
+		Windows: []rex.Window{{
+			WindowID:       "w1",
+			FocusedBlockID: "b1",
+			Layers: []rex.Layer{{Blocks: []rex.Block{
+				{BlockID: "b1", Owner: "studio"},
+				{BlockID: "b2", Owner: "laptop"},
+			}}},
+		}},
+	})
+	if !u.isInspected("s1") {
+		t.Fatal("expected session inspected after load")
+	}
+	if _, needInspect := u.eventGenOf("s1"); needInspect {
+		t.Fatal("expected eventGenOf to report needInspect=false once inspected")
+	}
+	wantUser(t, u, "Laptop")
+
+	// Closing Laptop's block b2 falls back to Studio, proving load populated b1 from the snapshot.
+	u.apply(closed("b2"))
+	wantUser(t, u, "Studio")
+
+	// Registering s2 and destroying it before load removes it from pending inspection.
+	u.register("s2")
+	u.apply(rex.SessionDestroyed{SessionID: "s2"})
+	if _, needInspect := u.eventGenOf("s2"); needInspect {
+		t.Fatal("destroyed session still reported needInspect=true")
+	}
+}
