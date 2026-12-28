@@ -16,7 +16,8 @@ const orphanCleanupTimeout = 5 * time.Second
 
 type forwardStarter interface {
 	StartForward(ctx context.Context, session rex.SessionID, agentSocket fspath.Path) (ForwardProc, error)
-	CloseOrphanedForwards(ctx context.Context, session rex.SessionID) error
+	ListSSHAgentForwards(ctx context.Context, session rex.SessionID) ([]rex.SSHAgentForward, error)
+	CloseForward(ctx context.Context, session rex.SessionID, block rex.BlockID) error
 }
 
 // ForwardProc waits for a running `rex forward ssh-agent` tunnel to exit.
@@ -191,10 +192,25 @@ func (f *forwarder) coolDown(ctx context.Context, session rex.SessionID, bo *bac
 func (f *forwarder) closeOrphan(ctx context.Context, session rex.SessionID) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), orphanCleanupTimeout)
 	defer cancel()
-	if err := f.starter.CloseOrphanedForwards(cleanupCtx, session); err != nil {
-		f.logger.Warn("failed to close orphaned forward after kill",
+	forwards, err := f.starter.ListSSHAgentForwards(cleanupCtx, session)
+	if err != nil {
+		f.logger.Warn("failed to list ssh-agent forwards after kill",
 			"session_id", string(session),
 			"err", err,
 		)
+		return
+	}
+	for _, fwd := range forwards {
+		if fwd.State == rex.ForwardStateActive {
+			continue
+		}
+		if err := f.starter.CloseForward(cleanupCtx, session, fwd.BlockID); err != nil {
+			f.logger.Warn("failed to close dead ssh-agent forward after kill",
+				"session_id", string(session),
+				"block_id", string(fwd.BlockID),
+				"state", string(fwd.State),
+				"err", err,
+			)
+		}
 	}
 }

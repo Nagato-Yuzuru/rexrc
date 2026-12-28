@@ -3,6 +3,7 @@ package follow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -17,9 +18,11 @@ import (
 
 type fakeForward struct {
 	ctx        context.Context //nolint:containedctx // test double ties fake process lifetime to caller ctx
+	blockID    rex.BlockID
 	exit       chan error
 	holdOnStop chan struct{}
 	stopErr    error
+	onKilled   func()
 }
 
 func (f *fakeForward) Wait() error {
@@ -31,6 +34,9 @@ func (f *fakeForward) Wait() error {
 			<-f.holdOnStop
 		}
 		if f.stopErr != nil {
+			if errors.Is(f.stopErr, rex.ErrForwardKilled) && f.onKilled != nil {
+				f.onKilled()
+			}
 			return f.stopErr
 		}
 		return f.ctx.Err()
@@ -67,6 +73,11 @@ type forwardAttempt struct {
 	proc    *fakeForward
 }
 
+type closedForward struct {
+	session rex.SessionID
+	block   rex.BlockID
+}
+
 type fakeHostClient struct {
 	mu       sync.Mutex
 	clients  []rex.ClientInfo
@@ -89,7 +100,8 @@ type fakeHostClient struct {
 	holdOrphanCleanup chan struct{}
 	attempts          []forwardAttempt
 	active            map[rex.SessionID]*fakeForward
-	orphanCleanups    []rex.SessionID
+	sshForwards       []rex.SSHAgentForward
+	closedForwards    []closedForward
 }
 
 func newFakeHostClient() *fakeHostClient {
@@ -198,11 +210,22 @@ func (f *fakeHostClient) StartForward(ctx context.Context, session rex.SessionID
 		return nil, err
 	}
 
+	blockID := rex.BlockID(fmt.Sprintf("b-fwd-%d", len(f.attempts)+1))
 	proc := &fakeForward{
 		ctx:        ctx,
+		blockID:    blockID,
 		exit:       make(chan error, 1),
 		holdOnStop: f.holdNextStop,
 		stopErr:    f.nextStopErr,
+	}
+	proc.onKilled = func() {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.sshForwards = append(f.sshForwards, rex.SSHAgentForward{
+			SessionID: session,
+			BlockID:   blockID,
+			State:     rex.ForwardStateAway,
+		})
 	}
 	f.holdNextStop = nil
 	f.nextStopErr = nil
@@ -223,17 +246,35 @@ func (f *fakeHostClient) StartForward(ctx context.Context, session rex.SessionID
 	return proc, nil
 }
 
-func (f *fakeHostClient) CloseOrphanedForwards(ctx context.Context, session rex.SessionID) error {
+func (f *fakeHostClient) ListSSHAgentForwards(ctx context.Context, session rex.SessionID) ([]rex.SSHAgentForward, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if session == "" {
+		return slices.Clone(f.sshForwards), nil
+	}
+	var out []rex.SSHAgentForward
+	for _, fwd := range f.sshForwards {
+		if fwd.SessionID == session {
+			out = append(out, fwd)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeHostClient) CloseForward(ctx context.Context, session rex.SessionID, block rex.BlockID) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		return errors.New("orphan cleanup ctx has no deadline")
 	}
 	f.mu.Lock()
 	hold := f.holdOrphanCleanup
 	f.mu.Unlock()
 	if hold != nil {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			return errors.New("orphan cleanup ctx has no deadline")
+		}
 		select {
 		case <-hold:
 		case <-ctx.Done():
@@ -242,7 +283,10 @@ func (f *fakeHostClient) CloseOrphanedForwards(ctx context.Context, session rex.
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.orphanCleanups = append(f.orphanCleanups, session)
+	f.closedForwards = append(f.closedForwards, closedForward{session: session, block: block})
+	f.sshForwards = slices.DeleteFunc(f.sshForwards, func(fwd rex.SSHAgentForward) bool {
+		return fwd.SessionID == session && fwd.BlockID == block
+	})
 	return nil
 }
 
@@ -273,10 +317,10 @@ func (f *fakeHostClient) snapshotAttempts() []forwardAttempt {
 	return slices.Clone(f.attempts)
 }
 
-func (f *fakeHostClient) snapshotOrphanCleanups() []rex.SessionID {
+func (f *fakeHostClient) snapshotClosedForwards() []closedForward {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.orphanCleanups)
+	return slices.Clone(f.closedForwards)
 }
 
 func silentLogger() *slog.Logger {
@@ -611,10 +655,10 @@ func TestOneBadSessionDoesNotAbortHostSync(t *testing.T) {
 	})
 }
 
-func TestForceKilledForwardCleansUpOrphans(t *testing.T) {
+func TestForceKilledForwardCleansUpDeadSSHAgentForwards(t *testing.T) {
 	t.Parallel()
 
-	t.Run("on takeover", func(t *testing.T) {
+	t.Run("on takeover closes away and orphaned forwards without touching active", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			fake := newFakeHostClient()
@@ -623,18 +667,33 @@ func TestForceKilledForwardCleansUpOrphans(t *testing.T) {
 				appClient("c-laptop", "Laptop"),
 				appClient("c-studio", "Studio"),
 			}
-			fake.sessions = []rex.Session{{SessionID: "s1"}}
+			fake.sessions = []rex.Session{{SessionID: "s1"}, {SessionID: "s2"}}
 			fake.setSinglePaneView("s1", "c-laptop")
+			fake.setSinglePaneView("s2", "c-studio")
 
 			startTestHost(t, fake)
 			stream := <-fake.streams
 			synctest.Wait()
 
+			// Simulate an already-active takeover forward from Studio plus an older orphan on s1
+			// and an away forward on Studio's session s2.
+			fake.mu.Lock()
+			fake.sshForwards = []rex.SSHAgentForward{
+				{SessionID: "s1", BlockID: "b-studio-active", State: rex.ForwardStateActive},
+				{SessionID: "s1", BlockID: "b-old-orphan", State: rex.ForwardStateOrphaned},
+				{SessionID: "s2", BlockID: "b-s2-away", State: rex.ForwardStateAway},
+			}
+			fake.mu.Unlock()
+
 			stream.events <- rex.BlockOwnerChanged{SessionID: "s1", BlockID: "b1", Owner: "c-studio"}
 			synctest.Wait()
 
-			if cleanups := fake.snapshotOrphanCleanups(); !slices.Equal(cleanups, []rex.SessionID{"s1"}) {
-				t.Fatalf("orphanCleanups = %v, want [s1]", cleanups)
+			wantClosed := []closedForward{
+				{session: "s1", block: "b-old-orphan"},
+				{session: "s1", block: "b-fwd-1"},
+			}
+			if closed := fake.snapshotClosedForwards(); !slices.Equal(closed, wantClosed) {
+				t.Fatalf("closedForwards = %v, want %v", closed, wantClosed)
 			}
 		})
 	})
@@ -658,19 +717,20 @@ func TestForceKilledForwardCleansUpOrphans(t *testing.T) {
 			synctest.Wait()
 			select {
 			case <-done:
-				t.Fatal("Host returned before orphan cleanup finished")
+				t.Fatal("Host returned before dead-forward cleanup finished")
 			default:
 			}
 
 			close(holdCleanup)
 			<-done
-			if cleanups := fake.snapshotOrphanCleanups(); !slices.Equal(cleanups, []rex.SessionID{"s1"}) {
-				t.Fatalf("orphanCleanups = %v, want [s1]", cleanups)
+			wantClosed := []closedForward{{session: "s1", block: "b-fwd-1"}}
+			if closed := fake.snapshotClosedForwards(); !slices.Equal(closed, wantClosed) {
+				t.Fatalf("closedForwards = %v, want %v", closed, wantClosed)
 			}
 		})
 	})
 
-	t.Run("clean stop does not clean up orphans", func(t *testing.T) {
+	t.Run("clean stop does not close forwards", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			fake := newFakeHostClient()
@@ -691,8 +751,94 @@ func TestForceKilledForwardCleansUpOrphans(t *testing.T) {
 
 			cancel()
 			<-done
-			if cleanups := fake.snapshotOrphanCleanups(); len(cleanups) != 0 {
-				t.Fatalf("orphanCleanups = %v, want empty", cleanups)
+			if closed := fake.snapshotClosedForwards(); len(closed) != 0 {
+				t.Fatalf("closedForwards = %v, want empty", closed)
+			}
+		})
+	})
+}
+
+func TestStartupCleansUpDeadSSHAgentForwards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("with another Mac connected preserves away forwards on its active and uninspected sessions", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeHostClient()
+			fake.clients = []rex.ClientInfo{
+				appClient("c-laptop", "Laptop"),
+				appClient("c-studio", "Studio"),
+			}
+			fake.sessions = []rex.Session{
+				{SessionID: "s-unused"},
+				{SessionID: "s-mine"},
+				{SessionID: "s-studio"},
+				{SessionID: "s-broken"},
+			}
+			fake.setSinglePaneView("s-unused", "")
+			fake.setSinglePaneView("s-mine", "c-laptop")
+			fake.setSinglePaneView("s-studio", "c-studio")
+			fake.viewErrs["s-broken"] = errors.New("inspect timeout")
+
+			fake.sshForwards = []rex.SSHAgentForward{
+				{SessionID: "s-unused", BlockID: "b-unused-away", State: rex.ForwardStateAway},
+				{SessionID: "s-unused", BlockID: "b-unused-orph", State: rex.ForwardStateOrphaned},
+				{SessionID: "s-mine", BlockID: "b-mine-away", State: rex.ForwardStateAway},
+				{SessionID: "s-mine", BlockID: "b-mine-active", State: rex.ForwardStateActive},
+				{SessionID: "s-studio", BlockID: "b-studio-away", State: rex.ForwardStateAway},
+				{SessionID: "s-studio", BlockID: "b-studio-orph", State: rex.ForwardStateOrphaned},
+				{SessionID: "s-studio", BlockID: "b-studio-active", State: rex.ForwardStateActive},
+				{SessionID: "s-broken", BlockID: "b-broken-away", State: rex.ForwardStateAway},
+				{SessionID: "s-broken", BlockID: "b-broken-orph", State: rex.ForwardStateOrphaned},
+			}
+
+			startTestHost(t, fake)
+			<-fake.streams
+			synctest.Wait()
+
+			wantClosed := []closedForward{
+				{session: "s-unused", block: "b-unused-away"},
+				{session: "s-unused", block: "b-unused-orph"},
+				{session: "s-mine", block: "b-mine-away"},
+				{session: "s-studio", block: "b-studio-orph"},
+				{session: "s-broken", block: "b-broken-orph"},
+			}
+			if closed := fake.snapshotClosedForwards(); !slices.Equal(closed, wantClosed) {
+				t.Fatalf("startup closedForwards = %v, want %v", closed, wantClosed)
+			}
+		})
+	})
+
+	t.Run("with no other Mac connected closes away forwards across all sessions", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeHostClient()
+			fake.clients = []rex.ClientInfo{
+				appClient("c-laptop", "Laptop"),
+				{ClientID: "c-cli", Info: rex.ClientMeta{Kind: "cli", Label: "Studio"}},
+			}
+			fake.sessions = []rex.Session{
+				{SessionID: "s-unused"},
+				{SessionID: "s-broken"},
+			}
+			fake.setSinglePaneView("s-unused", "")
+			fake.viewErrs["s-broken"] = errors.New("inspect timeout")
+			fake.sshForwards = []rex.SSHAgentForward{
+				{SessionID: "s-unused", BlockID: "b-unused-away", State: rex.ForwardStateAway},
+				{SessionID: "s-broken", BlockID: "b-broken-away", State: rex.ForwardStateAway},
+				{SessionID: "s-unused", BlockID: "b-unused-active", State: rex.ForwardStateActive},
+			}
+
+			startTestHost(t, fake)
+			<-fake.streams
+			synctest.Wait()
+
+			wantClosed := []closedForward{
+				{session: "s-unused", block: "b-unused-away"},
+				{session: "s-broken", block: "b-broken-away"},
+			}
+			if closed := fake.snapshotClosedForwards(); !slices.Equal(closed, wantClosed) {
+				t.Fatalf("startup closedForwards = %v, want %v", closed, wantClosed)
 			}
 		})
 	})

@@ -87,8 +87,59 @@ func followConnection(ctx context.Context, client Client, cfg Config, logger *sl
 	if err != nil {
 		return err
 	}
+	cleanStartupForwards(connCtx, client, current, cfg.Device, logger)
+	if connCtx.Err() != nil {
+		return connCtx.Err()
+	}
 	conn := &hostConn{device: cfg.Device, usage: current, forwards: forwards}
 	return conn.run(connCtx, feed.items)
+}
+
+func cleanStartupForwards(ctx context.Context, client Client, current *usage, self rex.Device, logger *slog.Logger) {
+	forwards, err := client.ListSSHAgentForwards(ctx, "")
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Warn("failed to list ssh-agent forwards at startup", "err", err)
+		}
+		return
+	}
+	otherAppConnected := current.hasOtherApp(self)
+	for _, fwd := range forwards {
+		if !shouldCloseStartupForward(fwd, current, self, otherAppConnected) {
+			continue
+		}
+		if err := client.CloseForward(ctx, fwd.SessionID, fwd.BlockID); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Warn("failed to close dead ssh-agent forward at startup",
+				"session_id", string(fwd.SessionID),
+				"block_id", string(fwd.BlockID),
+				"state", string(fwd.State),
+				"err", err,
+			)
+		}
+	}
+}
+
+func shouldCloseStartupForward(fwd rex.SSHAgentForward, current *usage, self rex.Device, otherAppConnected bool) bool {
+	switch fwd.State {
+	case rex.ForwardStateActive:
+		return false
+	case rex.ForwardStateOrphaned:
+		return true
+	case rex.ForwardStateAway:
+		if !otherAppConnected {
+			return true
+		}
+		if !current.isInspected(fwd.SessionID) {
+			return false
+		}
+		user, inUse := current.userOf(fwd.SessionID)
+		return !inUse || user == self
+	default:
+		return false
+	}
 }
 
 func snapshotUsage(ctx context.Context, client Client, logger *slog.Logger) (*usage, error) {

@@ -19,6 +19,9 @@
 	<key>KeepAlive</key>
 	<true/>
 
+	<key>ExitTimeOut</key>
+	<integer>25</integer>
+
 	<key>ProcessType</key>
 	<string>Background</string>
 

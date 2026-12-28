@@ -201,7 +201,14 @@ func (r *fakeRemote) StartForward(ctx context.Context, session rex.SessionID, _ 
 	return &fakeForwardProc{ctx: ctx, fail: r.failForward}, nil
 }
 
-func (r *fakeRemote) CloseOrphanedForwards(_ context.Context, _ rex.SessionID) error {
+func (r *fakeRemote) ListSSHAgentForwards(_ context.Context, _ rex.SessionID) ([]rex.SSHAgentForward, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.rpcCalls++
+	return nil, nil
+}
+
+func (r *fakeRemote) CloseForward(_ context.Context, _ rex.SessionID, _ rex.BlockID) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.rpcCalls++
