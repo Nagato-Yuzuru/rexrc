@@ -160,7 +160,7 @@ func TestRealFSNotifyReloadsDirectEditsAtomicRenamesAndSymlinks(t *testing.T) {
 		t.Fatalf("symlink sharedPath: %v", err)
 	}
 
-	local := newFakeLocal("host-self", "self.ts.net")
+	local := newFakeLocal("host-self")
 	box := newFakeRemote("host-box", "yuzuru", "Laptop")
 	local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 
@@ -242,7 +242,7 @@ func TestRealFSNotifyMissingPolicyDirLogsWarnOnce(t *testing.T) {
 	missingPath := missingDir.Join("follow-agent.toml")
 	missingLocalPath := missingDir.Join("follow-agent.local.toml")
 
-	local := newFakeLocal("host-self", "self.ts.net")
+	local := newFakeLocal("host-self")
 	box := newFakeRemote("host-box", "yuzuru", "Laptop")
 	local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 

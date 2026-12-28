@@ -3,6 +3,7 @@ package supervisor_test
 import (
 	"errors"
 	"os"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -190,9 +191,208 @@ func TestEndpointThatOnceReachedSelfIsProbedAgain(t *testing.T) {
 		h.start(t)
 		requireForwarding(t, box, false, "while it leads to this machine")
 
+		// Moving the endpoint without a host list change or local reconnect stays cached,
+		// even across a policy reload.
 		box.setHostID("host-a")
+		h.reloadCh <- syscall.SIGHUP
 		time.Sleep(time.Minute)
-		requireForwarding(t, box, true, "once it leads to a remote server")
+		requireForwarding(t, box, false, "before host list change or local reconnect")
+		if statusCalls, _ := box.probeCounts(); statusCalls != 1 {
+			t.Fatalf("self endpoint ServerStatus calls = %d, want 1 cached probe", statusCalls)
+		}
+
+		// A host list change drops the self-endpoint cache and probes again.
+		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
+		requireForwarding(t, box, true, "after hosts_changed")
+
+		// Reset back to self, then move again and verify local stream reconnect also drops the cache.
+		box.setHostID("host-self")
+		box.dropStream()
+		time.Sleep(3 * time.Second)
+		requireForwarding(t, box, false, "back on this machine")
+
+		box.setHostID("host-b")
+		h.local.dropStream()
+		time.Sleep(3 * time.Second)
+		requireForwarding(t, box, true, "after local event stream reconnect")
+	})
+}
+
+func TestZeroRexCallsAtSteadyStateForTenMinutes(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, allowTailnet)
+		box := h.addRemote("https://box.ts.net:443", "host-a")
+		self := h.addRemote("https://self.ts.net:443", "host-self")
+		untrusted := h.addRemote("https://outside.example.com:443", "host-out")
+		remoteHome := newFakeRemote("host-home", "yuzuru", "")
+		h.remotes["home.ts.net"] = remoteHome
+
+		h.local.mu.Lock()
+		h.local.hostList.Home = rex.HomeStatus{
+			Endpoint:    "home.ts.net",
+			ThisMachine: false,
+			Reached:     true,
+		}
+		h.local.hostList.Hosts = []rex.ListedHostEntry{
+			{Host: rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}}},
+			{Host: rex.SavedHost{Label: "self", Endpoints: []string{"self.ts.net"}}},
+			{Host: rex.SavedHost{Label: "outside", Endpoints: []string{"outside.example.com"}}},
+		}
+		h.local.mu.Unlock()
+
+		h.start(t)
+		requireForwarding(t, box, true, "steady state")
+
+		statusBefore, listBefore, localRPCBefore := h.local.counts()
+		if statusBefore != 1 {
+			t.Fatalf("initial Local.ServerStatus calls = %d, want 1", statusBefore)
+		}
+		boxBefore := box.totalRPCCalls()
+		selfBefore := self.totalRPCCalls()
+		untrustedBefore := untrusted.totalRPCCalls()
+		homeBefore := remoteHome.totalRPCCalls()
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+
+		statusAfter, listAfter, localRPCAfter := h.local.counts()
+		if statusAfter != statusBefore || listAfter != listBefore || localRPCAfter != localRPCBefore {
+			t.Fatalf("local RPCs during 10m idle = (%d, %d, %d), want unchanged (%d, %d, %d)",
+				statusAfter, listAfter, localRPCAfter, statusBefore, listBefore, localRPCBefore)
+		}
+		if box.totalRPCCalls() != boxBefore ||
+			self.totalRPCCalls() != selfBefore ||
+			untrusted.totalRPCCalls() != untrustedBefore ||
+			remoteHome.totalRPCCalls() != homeBefore {
+			t.Fatalf("remote RPCs changed during 10m idle: box=%d->%d self=%d->%d out=%d->%d home=%d->%d",
+				boxBefore, box.totalRPCCalls(),
+				selfBefore, self.totalRPCCalls(),
+				untrustedBefore, untrusted.totalRPCCalls(),
+				homeBefore, remoteHome.totalRPCCalls())
+		}
+	})
+}
+
+func TestHostAddedWhileEventStreamDownIsFoundOnReconnect(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, allowTailnet)
+		box1 := h.addRemote("https://box1.ts.net:443", "host-1")
+		box2 := h.addRemote("https://box2.ts.net:443", "host-2")
+		box3 := h.addRemote("https://box3.ts.net:443", "host-3")
+		offline := h.addRemote("https://offline.ts.net:443", "host-4")
+		offline.setStatusErr(errors.New("dial timeout"))
+		remoteHome := newFakeRemote("host-home", "yuzuru", "")
+		h.remotes["home.ts.net"] = remoteHome
+
+		h.local.mu.Lock()
+		h.local.hostList.Home = rex.HomeStatus{
+			Endpoint:    "home.ts.net",
+			ThisMachine: false,
+			Reached:     true,
+		}
+		h.local.hostList.Hosts = []rex.ListedHostEntry{
+			{Host: rex.SavedHost{Label: "box1", Endpoints: []string{"box1.ts.net"}}},
+			{Host: rex.SavedHost{Label: "offline", Endpoints: []string{"offline.ts.net"}}},
+		}
+		h.local.mu.Unlock()
+
+		h.start(t)
+		requireForwarding(t, box1, true, "initial box1")
+
+		// Pending remote retries must use exponential backoff without re-calling Local.ServerStatus or Local.ListHosts.
+		statusBeforeRetries, listBeforeRetries, _ := h.local.counts()
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		statusAfterRetries, listAfterRetries, _ := h.local.counts()
+		if statusAfterRetries != statusBeforeRetries || listAfterRetries != listBeforeRetries {
+			t.Fatalf("local calls during remote probe retries = (status %d->%d, list %d->%d), want no new calls",
+				statusBeforeRetries, statusAfterRetries, listBeforeRetries, listAfterRetries)
+		}
+		offline.setStatusErr(nil)
+		time.Sleep(20 * time.Second)
+		requireForwarding(t, offline, true, "offline host recovered via backoff")
+
+		// 1. Local stream drops; box2 is added while the stream is down.
+		h.local.setOpenEventsErr(errors.New("local daemon restarting"))
+		h.local.dropStream()
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+
+		h.local.mu.Lock()
+		h.local.hostList.Hosts = append(h.local.hostList.Hosts, rex.ListedHostEntry{
+			Host: rex.SavedHost{Label: "box2", Endpoints: []string{"box2.ts.net"}},
+		})
+		h.local.mu.Unlock()
+		requireForwarding(t, box2, false, "while local stream is down")
+
+		h.local.setOpenEventsErr(nil)
+		time.Sleep(3 * time.Second)
+		requireForwarding(t, box2, true, "after local stream reconnects")
+
+		// 2. Remote home stream drops; box3 is added while the home stream is down.
+		statusBeforeHomeDrop, _, _ := h.local.counts()
+		remoteHome.setOpenEventsErr(errors.New("home tunnel interrupted"))
+		remoteHome.dropStream()
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+
+		h.local.mu.Lock()
+		h.local.hostList.Hosts = append(h.local.hostList.Hosts, rex.ListedHostEntry{
+			Host: rex.SavedHost{Label: "box3", Endpoints: []string{"box3.ts.net"}},
+		})
+		h.local.mu.Unlock()
+		requireForwarding(t, box3, false, "while remote home stream is down")
+
+		remoteHome.setOpenEventsErr(nil)
+		time.Sleep(3 * time.Second)
+		requireForwarding(t, box3, true, "after remote home stream reconnects")
+		statusAfterHomeReconnect, _, _ := h.local.counts()
+		if statusAfterHomeReconnect != statusBeforeHomeDrop {
+			t.Fatalf("Local.ServerStatus calls on home reconnect = %d, want unchanged %d",
+				statusAfterHomeReconnect, statusBeforeHomeDrop)
+		}
+	})
+}
+
+func TestHostListWaitsForSubscriptionBarrierAndRetriesInitialLocalStatus(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, allowTailnet)
+		box := h.addRemote("https://box.ts.net:443", "host-a")
+
+		// Drop the first subscription probe (retried at 200ms) and fail the first Local.ServerStatus.
+		h.local.mu.Lock()
+		h.local.dropProbes = 1
+		h.local.statusErr = errors.New("server warming up")
+		h.local.mu.Unlock()
+
+		h.start(t)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+
+		// Before the subscription probe echoes at 200ms, neither ServerStatus nor ListHosts may run.
+		if statusCalls, listCalls, _ := h.local.counts(); statusCalls != 0 || listCalls != 0 {
+			t.Fatalf("before subscription barrier: statusCalls=%d listCalls=%d, want 0/0", statusCalls, listCalls)
+		}
+
+		// Host added before the barrier completes must be picked up once the barrier finishes.
+		h.local.mu.Lock()
+		h.local.hostList.Hosts = []rex.ListedHostEntry{
+			{Host: rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}}},
+		}
+		h.local.mu.Unlock()
+
+		// At 200ms the barrier completes and the first ServerStatus fails; clear statusErr for backoff retry.
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		h.local.mu.Lock()
+		h.local.statusErr = nil
+		h.local.mu.Unlock()
+
+		time.Sleep(2 * time.Second)
+		requireForwarding(t, box, true, "after barrier and Local.ServerStatus backoff recovery")
 	})
 }
 

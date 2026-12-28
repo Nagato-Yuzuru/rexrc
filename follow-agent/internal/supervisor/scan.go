@@ -29,11 +29,13 @@ type scan struct {
 type scanResult interface{ isScanResult() }
 
 type hostsListed struct {
-	from      *scan
-	status    rex.ServerStatus
-	statusErr error
-	hosts     rex.HostList
-	hostsErr  error
+	from          *scan
+	fetchedStatus bool
+	status        rex.ServerStatus
+	statusErr     error
+	fetchedHosts  bool
+	hosts         rex.HostList
+	hostsErr      error
 }
 
 type skipReason int
@@ -86,6 +88,7 @@ type hostsProbed struct {
 type probedEntry struct {
 	host    rex.SavedHost
 	target  *verifiedTarget
+	isLocal bool
 	pending bool
 	skip    hostSkip
 	err     error
@@ -101,30 +104,44 @@ func (s *supervisor) deliver(ctx context.Context, result scanResult) {
 	}
 }
 
-// listHosts asks the local server for its identity and the saved hosts.
-func (s *supervisor) listHosts(ctx context.Context, sc *scan) {
-	result := hostsListed{from: sc}
+// fetchLocal asks the local server for its identity and/or the saved host list.
+func (s *supervisor) fetchLocal(ctx context.Context, sc *scan, fetchStatus, fetchHosts bool) {
+	result := hostsListed{
+		from:          sc,
+		fetchedStatus: fetchStatus,
+		fetchedHosts:  fetchHosts,
+	}
 
-	statusCtx, cancelStatus := context.WithTimeout(ctx, probeTimeout)
-	defer cancelStatus()
-	result.status, result.statusErr = s.env.Local.ServerStatus(statusCtx)
+	if fetchStatus {
+		statusCtx, cancelStatus := context.WithTimeout(ctx, probeTimeout)
+		defer cancelStatus()
+		result.status, result.statusErr = s.env.Local.ServerStatus(statusCtx)
+		if result.statusErr != nil || result.status.HostID == "" {
+			result.fetchedHosts = false
+			s.deliver(ctx, result)
+			return
+		}
+	}
 
-	listCtx, cancelList := context.WithTimeout(ctx, listTimeout)
-	defer cancelList()
-	result.hosts, result.hostsErr = s.env.Local.ListHosts(listCtx)
+	if fetchHosts {
+		listCtx, cancelList := context.WithTimeout(ctx, listTimeout)
+		defer cancelList()
+		result.hosts, result.hostsErr = s.env.Local.ListHosts(listCtx)
+	}
 
 	s.deliver(ctx, result)
 }
 
-// prober checks saved hosts against one policy and local identity.
+// prober checks saved hosts against one policy and local host_id.
 // It only reads its fields, so entries can be probed concurrently.
 type prober struct {
-	env        Env
-	socketStat func(fspath.Path) bool
-	logger     *slog.Logger
-	pol        policy.Policy
-	local      localIdentity
-	covered    map[rex.HostID]struct{} // hosts already followed
+	env           Env
+	socketStat    func(fspath.Path) bool
+	logger        *slog.Logger
+	pol           policy.Policy
+	localHostID   rex.HostID
+	selfEndpoints map[string]struct{}
+	covered       map[rex.HostID]struct{} // hosts already followed
 }
 
 // endpointProbe is the outcome of checking one endpoint of a saved host.
@@ -175,10 +192,11 @@ func (p *prober) probeEntry(ctx context.Context, host rex.SavedHost) probedEntry
 		if endpoint == "" {
 			continue
 		}
-		if p.local.isSelfEndpoint(endpoint) {
+		if _, isSelf := p.selfEndpoints[endpoint]; isSelf {
 			return probedEntry{
-				host: host,
-				skip: hostSkip{reason: skipThisMachine, endpoint: endpoint},
+				host:    host,
+				isLocal: true,
+				skip:    hostSkip{reason: skipThisMachine, endpoint: endpoint},
 			}
 		}
 		if !p.pol.NeedsProbe(endpoint) {
@@ -193,8 +211,9 @@ func (p *prober) probeEntry(ctx context.Context, host rex.SavedHost) probedEntry
 		r := p.probeEndpoint(ctx, rex.Host(endpoint))
 		if r.isLocal {
 			return probedEntry{
-				host: host,
-				skip: hostSkip{reason: skipThisMachine, endpoint: endpoint},
+				host:    host,
+				isLocal: true,
+				skip:    hostSkip{reason: skipThisMachine, endpoint: endpoint},
 			}
 		}
 		if r.target != nil {
@@ -262,7 +281,7 @@ func (p *prober) judge(ctx context.Context, endpoint rex.Host, client HostClient
 			skip: hostSkip{reason: skipMissingHostID, endpoint: string(endpoint)},
 		}
 	}
-	if hostID == p.local.hostID {
+	if hostID == p.localHostID {
 		p.logger.Debug("excluding local rex server endpoint", "host", string(endpoint))
 		return endpointProbe{
 			isLocal: true,

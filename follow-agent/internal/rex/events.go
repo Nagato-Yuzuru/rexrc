@@ -56,22 +56,9 @@ type Session struct {
 	Label     string    `json:"label"`
 }
 
-// ServerStatus holds identity and listener metadata returned by `server.status`.
+// ServerStatus holds identity metadata returned by `server.status`.
 type ServerStatus struct {
-	HostID    HostID           `json:"host_id"`
-	Tailscale *TailscaleStatus `json:"tailscale"`
-	Listeners []ListenerStatus `json:"listeners"`
-}
-
-// TailscaleStatus holds built-in Tailscale listener metadata from `server.status`.
-type TailscaleStatus struct {
-	DNSName string `json:"dns_name"`
-}
-
-// ListenerStatus describes one listener entry from `server.status`.
-type ListenerStatus struct {
-	Endpoint  string   `json:"endpoint"`
-	Addresses []string `json:"addresses"`
+	HostID HostID `json:"host_id"`
 }
 
 // HostList is the output of `rex hosts list --json`.

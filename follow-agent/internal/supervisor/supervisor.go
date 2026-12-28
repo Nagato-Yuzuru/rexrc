@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cenkalti/backoff/v5"
+
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/follow"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
@@ -22,12 +24,10 @@ import (
 )
 
 const (
-	probeTimeout          = 5 * time.Second
-	listTimeout           = 15 * time.Second // rex waits up to 10s for an unreachable home, then prints its last known list
-	maxConcurrentProbes   = 8
-	policySettleDelay     = 150 * time.Millisecond // coalesces non-atomic truncate+write saves after a file event
-	pendingRescanInterval = 10 * time.Second
-	steadyRescanInterval  = 60 * time.Second
+	probeTimeout        = 5 * time.Second
+	listTimeout         = 15 * time.Second // rex waits up to 10s for an unreachable home, then prints its last known list
+	maxConcurrentProbes = 8
+	policySettleDelay   = 150 * time.Millisecond // coalesces non-atomic truncate+write saves after a file event
 )
 
 // HostClient combines session-following operations with read-only server identity RPCs.
@@ -39,9 +39,9 @@ type HostClient interface {
 
 // LocalClient queries the local machine's Rex server and saved host list.
 type LocalClient interface {
+	follow.EventSource
 	ServerStatus(ctx context.Context) (rex.ServerStatus, error)
 	ListHosts(ctx context.Context) (rex.HostList, error)
-	OpenEvents(ctx context.Context) (follow.EventReader, error)
 }
 
 // Env supplies external capabilities to Run.
@@ -85,62 +85,6 @@ type verifiedTarget struct {
 	client   HostClient
 }
 
-// localIdentity recognizes this machine's own server. It is immutable once built.
-type localIdentity struct {
-	hostID        rex.HostID
-	selfUnixPaths map[fspath.Path]struct{}
-	selfEndpoints map[string]struct{}
-}
-
-func newLocalIdentity(status rex.ServerStatus) localIdentity {
-	l := localIdentity{
-		hostID:        status.HostID,
-		selfUnixPaths: make(map[fspath.Path]struct{}),
-		selfEndpoints: make(map[string]struct{}),
-	}
-	if status.Tailscale != nil {
-		l.markSelf(status.Tailscale.DNSName)
-	}
-	for _, ln := range status.Listeners {
-		l.markSelf(ln.Endpoint)
-		for _, addr := range ln.Addresses {
-			l.markSelf(addr)
-		}
-	}
-	return l
-}
-
-func (l localIdentity) markSelf(endpoint string) {
-	trimmed := strings.TrimSpace(endpoint)
-	if trimmed == "" {
-		return
-	}
-	if sock, ok := policy.UnixSocketPath(trimmed); ok {
-		l.selfUnixPaths[sock] = struct{}{}
-		return
-	}
-	l.selfEndpoints[strings.ToLower(trimmed)] = struct{}{}
-}
-
-func (l localIdentity) isSelfEndpoint(endpoint string) bool {
-	trimmed := strings.TrimSpace(endpoint)
-	if sock, ok := policy.UnixSocketPath(trimmed); ok {
-		_, found := l.selfUnixPaths[sock]
-		return found
-	}
-	lower := strings.ToLower(trimmed)
-	if _, found := l.selfEndpoints[lower]; found {
-		return true
-	}
-	if _, afterScheme, hasScheme := strings.Cut(lower, "://"); hasScheme {
-		hostOnly, _, _ := strings.Cut(afterScheme, "/")
-		if _, found := l.selfEndpoints[hostOnly]; found {
-			return true
-		}
-	}
-	return false
-}
-
 // Run loads the initial policy, watches Rex host list changes and policy file
 // edits, and supervises follow.Host workers until ctx is cancelled.
 func Run(ctx context.Context, env Env, cfg Config) error {
@@ -162,19 +106,23 @@ func Run(ctx context.Context, env Env, cfg Config) error {
 	}
 
 	sup := &supervisor{
-		env:         env,
-		socketStat:  socketStat,
-		watchPolicy: watchPolicy,
-		cfg:         cfg,
-		logger:      cfg.Logger.With("device", string(cfg.Device)),
-		pol:         pol,
-		polFP:       fp,
-		running:     make(map[rex.Host]*activeWorker),
-		skipStates:  make(map[string]hostSkip),
-		scanCh:      make(chan scanResult),
-		wakeCh:      make(chan struct{}, 1),
-		policyCh:    make(chan struct{}, 1),
-		evictCh:     make(chan eviction, 8),
+		env:             env,
+		socketStat:      socketStat,
+		watchPolicy:     watchPolicy,
+		cfg:             cfg,
+		logger:          cfg.Logger.With("device", string(cfg.Device)),
+		pol:             pol,
+		polFP:           fp,
+		needLocalStatus: true,
+		needHostList:    true,
+		selfEndpoints:   make(map[string]struct{}),
+		running:         make(map[rex.Host]*activeWorker),
+		skipStates:      make(map[string]hostSkip),
+		retryBackoff:    follow.NewBackoff(),
+		scanCh:          make(chan scanResult),
+		wakeCh:          make(chan struct{}, 1),
+		policyCh:        make(chan struct{}, 1),
+		evictCh:         make(chan eviction, 8),
 	}
 	sup.publishGuard()
 
@@ -195,29 +143,36 @@ type supervisor struct {
 	cfg         Config
 	logger      *slog.Logger
 
-	pol         policy.Policy
-	polFP       policy.Fingerprint // files that pol came from
-	lastLoadErr string
-	local       localIdentity
-	guard       atomic.Pointer[guardSnapshot]
+	pol             policy.Policy
+	polFP           policy.Fingerprint // files that pol came from
+	lastLoadErr     string
+	localHostID     rex.HostID
+	needLocalStatus bool
+	hasLocalStream  bool
+	hostList        rex.HostList
+	needHostList    bool
+	selfEndpoints   map[string]struct{}
+	guard           atomic.Pointer[guardSnapshot]
+	localReset      atomic.Bool
 
 	running    map[rex.Host]*activeWorker
 	skipStates map[string]hostSkip
 	homeTarget rex.Host
 	homeCancel context.CancelFunc
 
-	scan     *scan // nil when no scan is in flight
-	rescan   *time.Timer
-	scanCh   chan scanResult
-	wakeCh   chan struct{} // capacity 1: one pending wake covers any number of changes
-	policyCh chan struct{} // capacity 1: coalesces bursts of file watcher notifications
-	evictCh  chan eviction
-	wg       sync.WaitGroup
+	scan         *scan // nil when no scan is in flight
+	rescan       *time.Timer
+	retryBackoff *backoff.ExponentialBackOff
+	scanCh       chan scanResult
+	wakeCh       chan struct{} // capacity 1: one pending wake covers any number of changes
+	policyCh     chan struct{} // capacity 1: coalesces bursts of file watcher notifications
+	evictCh      chan eviction
+	wg           sync.WaitGroup
 }
 
 func (s *supervisor) publishGuard() {
 	s.guard.Store(&guardSnapshot{
-		localHostID: s.local.hostID,
+		localHostID: s.localHostID,
 		pol:         s.pol,
 	})
 }
@@ -240,13 +195,15 @@ func (s *supervisor) run(ctx context.Context) {
 	})
 	s.startPolicyWatcher(runCtx)
 
-	s.rescan = time.NewTimer(steadyRescanInterval)
+	s.rescan = time.NewTimer(0)
+	if !s.rescan.Stop() {
+		<-s.rescan.C
+	}
 	defer s.rescan.Stop()
 	policySettle := time.NewTimer(policySettleDelay)
 	policySettle.Stop()
 	defer policySettle.Stop()
 
-	s.startScan(runCtx)
 	for {
 		select {
 		case <-runCtx.Done():
@@ -262,7 +219,7 @@ func (s *supervisor) run(ctx context.Context) {
 				s.reloadPolicy(runCtx, true)
 			}
 		case <-s.wakeCh:
-			s.startScan(runCtx)
+			s.onWake(runCtx)
 		case ev := <-s.evictCh:
 			s.evict(runCtx, ev)
 		case <-s.rescan.C:
@@ -271,6 +228,17 @@ func (s *supervisor) run(ctx context.Context) {
 			s.handleScan(runCtx, result)
 		}
 	}
+}
+
+func (s *supervisor) onWake(ctx context.Context) {
+	if s.localReset.Swap(false) {
+		s.hasLocalStream = true
+		s.needLocalStatus = true
+	}
+	s.needHostList = true
+	clear(s.selfEndpoints)
+	s.retryBackoff.Reset()
+	s.startScan(ctx)
 }
 
 func (s *supervisor) startPolicyWatcher(ctx context.Context) {
@@ -318,7 +286,11 @@ func (s *supervisor) reloadPolicy(ctx context.Context, dedupErr bool) {
 	s.publishGuard()
 	s.dropWorkers(func(w *activeWorker) bool { return !s.stillAllowed(w) }, "disallowed_by_policy")
 	s.logger.Info("reloaded policy")
-	s.startScan(ctx)
+	s.needHostList = true
+	s.retryBackoff.Reset()
+	if s.hasLocalStream {
+		s.startScan(ctx)
+	}
 }
 
 // logLoadError suppresses repeated identical errors from file events, while always
@@ -339,8 +311,15 @@ func (s *supervisor) startScan(ctx context.Context) {
 	scanCtx, cancel := context.WithCancel(ctx)
 	sc := &scan{ctx: scanCtx, cancel: cancel}
 	s.scan = sc
-	s.rescan.Stop() // finishScan sets it again
-	s.wg.Go(func() { s.listHosts(scanCtx, sc) })
+	s.rescan.Stop()
+
+	fetchStatus := s.needLocalStatus || s.localHostID == ""
+	fetchHosts := s.needHostList
+	if fetchStatus || fetchHosts {
+		s.wg.Go(func() { s.fetchLocal(scanCtx, sc, fetchStatus, fetchHosts) })
+		return
+	}
+	s.probeKnownHosts(ctx, sc)
 }
 
 // queueScan begins a scan once any in flight has finished. A host that keeps
@@ -361,11 +340,11 @@ func (s *supervisor) finishScan(ctx context.Context, pending bool) {
 		s.startScan(ctx)
 		return
 	}
-	delay := steadyRescanInterval
 	if pending {
-		delay = pendingRescanInterval
+		s.rescan.Reset(s.retryBackoff.NextBackOff())
+		return
 	}
-	s.rescan.Reset(delay)
+	s.retryBackoff.Reset()
 }
 
 func (s *supervisor) handleScan(ctx context.Context, result scanResult) {
@@ -383,6 +362,9 @@ func (s *supervisor) handleScan(ctx context.Context, result scanResult) {
 
 func (s *supervisor) onProbed(ctx context.Context, r hostsProbed) {
 	for _, entry := range r.entries {
+		if entry.isLocal && entry.skip.endpoint != "" {
+			s.selfEndpoints[entry.skip.endpoint] = struct{}{}
+		}
 		if entry.target == nil {
 			s.noteSkip(entry.host, entry.skip, entry.err)
 			continue
@@ -400,49 +382,68 @@ func (s *supervisor) onProbed(ctx context.Context, r hostsProbed) {
 }
 
 func (s *supervisor) onListed(ctx context.Context, r hostsListed) {
-	switch {
-	case r.statusErr != nil:
-		s.logger.Warn("failed to query local rex server status", "err", r.statusErr)
-	case r.status.HostID == "":
-		s.logger.Warn("local rex server reported empty host_id")
-	default:
-		s.local = newLocalIdentity(r.status)
-		s.publishGuard()
+	if r.fetchedStatus {
+		switch {
+		case r.statusErr != nil:
+			s.logger.Warn("failed to query local rex server status", "err", r.statusErr)
+			s.localHostID = ""
+			s.publishGuard()
+		case r.status.HostID == "":
+			s.logger.Warn("local rex server reported empty host_id")
+			s.localHostID = ""
+			s.publishGuard()
+		default:
+			s.localHostID = r.status.HostID
+			s.needLocalStatus = false
+			s.publishGuard()
+		}
 	}
-	if s.local.hostID == "" {
+	if s.localHostID == "" {
 		s.finishScan(ctx, true) // without it, this machine could be taken for a remote host
 		return
 	}
-	if r.hostsErr != nil {
-		s.logger.Warn("failed to list rex hosts", "err", r.hostsErr)
-		s.finishScan(ctx, true)
-		return
+	if r.fetchedHosts {
+		if r.hostsErr != nil {
+			s.logger.Warn("failed to list rex hosts", "err", r.hostsErr)
+			s.finishScan(ctx, true)
+			return
+		}
+		s.hostList = r.hosts
+		s.needHostList = false
+		s.syncHomeWatcher(ctx, r.hosts.Home)
+		listed := collectListedEndpoints(r.hosts.Hosts)
+		s.dropWorkers(func(w *activeWorker) bool {
+			_, ok := listed[w.endpoint]
+			return !ok
+		}, "removed_from_hosts")
+		s.dropWorkers(func(w *activeWorker) bool { return !s.stillAllowed(w) }, "disallowed_by_policy")
 	}
 
-	s.syncHomeWatcher(ctx, r.hosts.Home)
-	listed := collectListedEndpoints(r.hosts.Hosts)
-	s.dropWorkers(func(w *activeWorker) bool {
-		_, ok := listed[w.endpoint]
-		return !ok
-	}, "removed_from_hosts")
-	s.dropWorkers(func(w *activeWorker) bool { return !s.stillAllowed(w) }, "disallowed_by_policy")
+	s.probeKnownHosts(ctx, r.from)
+}
 
+func (s *supervisor) probeKnownHosts(ctx context.Context, sc *scan) {
 	covered := make(map[rex.HostID]struct{}, len(s.running))
 	for _, w := range s.running {
 		covered[w.id.hostID] = struct{}{}
 	}
-	entries := s.selectEntriesToProbe(r.hosts.Hosts, covered)
+	entries := s.selectEntriesToProbe(s.hostList.Hosts, covered)
+	if len(entries) == 0 {
+		s.finishScan(ctx, false)
+		return
+	}
 	p := &prober{
-		env:        s.env,
-		socketStat: s.socketStat,
-		logger:     s.logger,
-		pol:        s.pol,
-		local:      s.local,
-		covered:    covered,
+		env:           s.env,
+		socketStat:    s.socketStat,
+		logger:        s.logger,
+		pol:           s.pol,
+		localHostID:   s.localHostID,
+		selfEndpoints: maps.Clone(s.selfEndpoints),
+		covered:       covered,
 	}
 	s.wg.Go(func() {
-		probed, pending := p.run(r.from.ctx, entries)
-		s.deliver(r.from.ctx, hostsProbed{from: r.from, entries: probed, pending: pending})
+		probed, pending := p.run(sc.ctx, entries)
+		s.deliver(sc.ctx, hostsProbed{from: sc, entries: probed, pending: pending})
 	})
 }
 
@@ -459,7 +460,7 @@ func (s *supervisor) selectEntriesToProbe(
 		switch {
 		case s.hasRunningEndpoint(host):
 			delete(s.skipStates, key)
-		case host.HostID != "" && host.HostID == s.local.hostID:
+		case host.HostID != "" && host.HostID == s.localHostID:
 			s.noteSkip(host, hostSkip{
 				reason:   skipThisMachine,
 				endpoint: firstEndpoint(host.Endpoints),
@@ -551,7 +552,7 @@ func hasKey[K comparable, V any](m map[K]V, k K) bool {
 func (s *supervisor) syncHomeWatcher(ctx context.Context, home rex.HomeStatus) {
 	var want rex.Host
 	if !home.ThisMachine {
-		if trimmed := strings.TrimSpace(home.Endpoint); trimmed != "" && !s.local.isSelfEndpoint(trimmed) {
+		if trimmed := strings.TrimSpace(home.Endpoint); trimmed != "" {
 			want = rex.Host(trimmed)
 		}
 	}
@@ -595,7 +596,7 @@ func collectListedEndpoints(entries []rex.ListedHostEntry) map[rex.Host]struct{}
 // account that nobody asked for, the worker has to be probed again.
 func (s *supervisor) stillAllowed(w *activeWorker) bool {
 	endpoint := string(w.endpoint)
-	if w.id.hostID == s.local.hostID || s.local.isSelfEndpoint(endpoint) {
+	if w.id.hostID == s.localHostID {
 		return false
 	}
 	if s.pol.NeedsAccount(endpoint, w.id.hostID) && !w.id.accountKnown {
@@ -621,6 +622,7 @@ func (s *supervisor) evict(ctx context.Context, ev eviction) {
 	ev.worker.cancel()
 	delete(s.running, ev.worker.endpoint)
 	s.logger.Warn("evicted host", "host", string(ev.worker.endpoint), "reason", ev.reason)
+	s.retryBackoff.Reset()
 	s.queueScan(ctx)
 }
 
@@ -651,17 +653,11 @@ func (s *supervisor) startWorker(ctx context.Context, target verifiedTarget) boo
 	return true
 }
 
-type eventOpener interface {
-	OpenEvents(ctx context.Context) (follow.EventReader, error)
-}
-
-func (s *supervisor) watchHostEvents(ctx context.Context, source eventOpener, notifyConnect bool) {
+func (s *supervisor) watchHostEvents(ctx context.Context, source follow.EventSource, isLocal bool) {
 	bo := follow.NewBackoff()
-	var hadConnect bool
 	for {
 		started := time.Now()
-		err := s.consumeHostEvents(ctx, source, notifyConnect && hadConnect)
-		hadConnect = true
+		err := s.consumeHostEvents(ctx, source, isLocal)
 		if ctx.Err() != nil {
 			return
 		}
@@ -681,8 +677,8 @@ func (s *supervisor) watchHostEvents(ctx context.Context, source eventOpener, no
 	}
 }
 
-func (s *supervisor) consumeHostEvents(ctx context.Context, source eventOpener, notifyReady bool) error {
-	stream, err := source.OpenEvents(ctx)
+func (s *supervisor) consumeHostEvents(ctx context.Context, source follow.EventSource, isLocal bool) error {
+	stream, err := follow.OpenLiveFeed(ctx, source, s.logger)
 	if err != nil {
 		return err
 	}
@@ -690,21 +686,22 @@ func (s *supervisor) consumeHostEvents(ctx context.Context, source eventOpener, 
 		_ = stream.Close() //nolint:errcheck // closing broken or cancelled stream during teardown
 	}()
 
-	if notifyReady {
-		s.wake()
-	}
+	s.wake(isLocal)
 	for {
 		ev, err := stream.Next()
 		if err != nil {
 			return err
 		}
 		if _, ok := ev.(rex.HostsChanged); ok {
-			s.wake()
+			s.wake(false)
 		}
 	}
 }
 
-func (s *supervisor) wake() {
+func (s *supervisor) wake(localConnected bool) {
+	if localConnected {
+		s.localReset.Store(true)
+	}
 	select {
 	case s.wakeCh <- struct{}{}:
 	default:
