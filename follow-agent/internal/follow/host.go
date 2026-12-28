@@ -43,17 +43,17 @@ func Host(ctx context.Context, client Client, cfg Config) {
 	logger.Info("following host")
 	defer logger.Info("stopped following host")
 
-	var delay time.Duration
+	bo := NewBackoff()
 	for {
 		started := time.Now()
 		err := followConnection(ctx, client, cfg, logger)
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(started) >= healthyResetAfter {
-			delay = 0
+		if time.Since(started) >= HealthyResetAfter {
+			bo.Reset()
 		}
-		delay = nextBackoff(delay)
+		delay := bo.NextBackOff()
 		logger.Warn("host stream ended; scheduling reconnect",
 			"backoff_ms", delay.Milliseconds(),
 			"err", err,

@@ -151,24 +151,12 @@ func (c *Client) ServerAccount(ctx context.Context) (string, error) {
 
 // ListHosts runs `rex hosts list --json` to read saved remote hosts.
 func (c *Client) ListHosts(ctx context.Context) (HostList, error) {
-	callCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, defaultCallTimeout)
-		defer cancel()
-	}
-
-	cmd := c.command(callCtx, eventStopWaitDelay, "hosts", "list", "--json")
-	var stdout bytes.Buffer
-	var stderr tailBuffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return HostList{}, wrapExecError("rex hosts list", err, stderr.String())
+	raw, err := c.runCommand(ctx, "rex hosts list", nil, "hosts", "list", "--json")
+	if err != nil {
+		return HostList{}, err
 	}
 	var list HostList
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &list); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &list); err != nil {
 		return HostList{}, fmt.Errorf("decoding rex hosts list: %w: %v", ErrCommandFailed, err)
 	}
 	return list, nil
@@ -210,29 +198,11 @@ func (c *Client) SendSubscriptionProbe(ctx context.Context, label string) error 
 // to clear any server tunnel left orphaned after a forced kill, without touching
 // active forwards owned by other devices.
 func (c *Client) CloseOrphanedForwards(ctx context.Context, sessionID SessionID) error {
-	callCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, defaultCallTimeout)
-		defer cancel()
-	}
-	cmd := c.command(callCtx, eventStopWaitDelay, "forward", "close", "--orphaned", "-s", string(sessionID))
-	var stderr tailBuffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return wrapExecError("rex forward close --orphaned", err, stderr.String())
-	}
-	return nil
+	_, err := c.runCommand(ctx, "rex forward close --orphaned", nil, "forward", "close", "--orphaned", "-s", string(sessionID))
+	return err
 }
 
 func (c *Client) call(ctx context.Context, method string, in, out any) error {
-	callCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		callCtx, cancel = context.WithTimeout(ctx, defaultCallTimeout)
-		defer cancel()
-	}
-
 	body := []byte("{}")
 	if in != nil {
 		encoded, err := json.Marshal(in)
@@ -242,24 +212,41 @@ func (c *Client) call(ctx context.Context, method string, in, out any) error {
 		body = encoded
 	}
 
-	cmd := c.command(callCtx, eventStopWaitDelay, "api", "call", method, "-")
-	cmd.Stdin = bytes.NewReader(body)
+	raw, err := c.runCommand(ctx, "rex api call "+method, body, "api", "call", method, "-")
+	if err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if out == nil || len(trimmed) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, out); err != nil {
+		return fmt.Errorf("decoding %s response: %w: %v", method, ErrCommandFailed, err)
+	}
+	return nil
+}
+
+func (c *Client) runCommand(ctx context.Context, op string, stdin []byte, args ...string) ([]byte, error) {
+	callCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		callCtx, cancel = context.WithTimeout(ctx, defaultCallTimeout)
+		defer cancel()
+	}
+
+	cmd := c.command(callCtx, eventStopWaitDelay, args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var stdout bytes.Buffer
 	var stderr tailBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return wrapExecError("rex api call "+method, err, stderr.String())
+		return nil, wrapExecError(op, err, stderr.String())
 	}
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if out == nil || len(raw) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("decoding %s response: %w: %v", method, ErrCommandFailed, err)
-	}
-	return nil
+	return stdout.Bytes(), nil
 }
 
 // EventStream reads newline-delimited JSON events from `rex events --all --json`.

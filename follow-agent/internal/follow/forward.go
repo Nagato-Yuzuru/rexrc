@@ -9,6 +9,7 @@ import (
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
+	"github.com/cenkalti/backoff/v5"
 )
 
 const orphanCleanupTimeout = 5 * time.Second
@@ -41,12 +42,12 @@ type forwardState interface {
 type running struct {
 	cancel    context.CancelFunc
 	startedAt time.Time
-	lastDelay time.Duration // cooldown that preceded this run; zero if none
+	bo        *backoff.ExponentialBackOff
 }
 
 type coolingDown struct {
 	timer *time.Timer
-	delay time.Duration
+	bo    *backoff.ExponentialBackOff
 }
 
 func (r *running) leave()     { r.cancel() }
@@ -97,11 +98,11 @@ func newForwarder(starter forwardStarter, agentSocket fspath.Path, logger *slog.
 func (f *forwarder) ensure(ctx context.Context, session rex.SessionID) {
 	switch state := f.states[session].(type) {
 	case nil:
-		f.start(ctx, session, 0)
+		f.start(ctx, session, NewBackoff())
 	case *running:
 	case *coolingDown:
 		state.leave()
-		f.start(ctx, session, state.delay)
+		f.start(ctx, session, state.bo)
 	}
 }
 
@@ -123,7 +124,7 @@ func (f *forwarder) handle(ctx context.Context, signal forwardSignal) {
 		}
 	case cooldownElapsed:
 		if f.states[s.session] == s.from {
-			f.start(ctx, s.session, s.from.delay)
+			f.start(ctx, s.session, s.from.bo)
 		}
 	}
 }
@@ -133,15 +134,15 @@ func (f *forwarder) wait() {
 	f.wg.Wait()
 }
 
-func (f *forwarder) start(ctx context.Context, session rex.SessionID, lastDelay time.Duration) {
+func (f *forwarder) start(ctx context.Context, session rex.SessionID, bo *backoff.ExponentialBackOff) {
 	runCtx, cancel := context.WithCancel(ctx)
 	proc, err := f.starter.StartForward(runCtx, session, f.agentSocket)
 	if err != nil {
 		cancel()
-		f.coolDown(ctx, session, lastDelay, err)
+		f.coolDown(ctx, session, bo, err)
 		return
 	}
-	run := &running{cancel: cancel, startedAt: time.Now(), lastDelay: lastDelay}
+	run := &running{cancel: cancel, startedAt: time.Now(), bo: bo}
 	f.states[session] = run
 	f.logger.Info("forwarding ssh-agent", "session_id", string(session))
 
@@ -165,22 +166,22 @@ func (f *forwarder) onExit(ctx context.Context, exit forwardExited) {
 	if ctx.Err() != nil {
 		return
 	}
-	lastDelay := exit.from.lastDelay
-	if time.Since(exit.from.startedAt) >= healthyResetAfter {
-		lastDelay = 0
+	if time.Since(exit.from.startedAt) >= HealthyResetAfter {
+		exit.from.bo.Reset()
 	}
-	f.coolDown(ctx, exit.session, lastDelay, exit.err)
+	f.coolDown(ctx, exit.session, exit.from.bo, exit.err)
 }
 
-func (f *forwarder) coolDown(ctx context.Context, session rex.SessionID, lastDelay time.Duration, cause error) {
-	state := &coolingDown{delay: nextBackoff(lastDelay)}
-	state.timer = time.AfterFunc(state.delay, func() {
+func (f *forwarder) coolDown(ctx context.Context, session rex.SessionID, bo *backoff.ExponentialBackOff, cause error) {
+	delay := bo.NextBackOff()
+	state := &coolingDown{bo: bo}
+	state.timer = time.AfterFunc(delay, func() {
 		send[forwardSignal](ctx, f.signals, cooldownElapsed{session: session, from: state})
 	})
 	f.states[session] = state
 	f.logger.Warn("forward failed; scheduling retry",
 		"session_id", string(session),
-		"backoff_ms", state.delay.Milliseconds(),
+		"backoff_ms", delay.Milliseconds(),
 		"err", cause,
 	)
 }
