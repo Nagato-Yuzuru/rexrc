@@ -17,8 +17,9 @@ type usage struct {
 }
 
 type sessionUsage struct {
-	owners map[rex.BlockID]rex.ClientID // owned blocks only
-	latest rex.Device                   // the last device whose app became an owner
+	owners    map[rex.BlockID]rex.ClientID // owned blocks only
+	latest    rex.Device                   // the last device whose app became an owner
+	inspected bool
 }
 
 func newUsage(clients []rex.ClientInfo) *usage {
@@ -44,6 +45,21 @@ func (u *usage) load(id rex.SessionID, view rex.SessionView) {
 	if focused, ok := view.FocusedOwner(); ok {
 		session.latest = u.apps[focused]
 	}
+	session.inspected = true
+}
+
+func (u *usage) isInspected(id rex.SessionID) bool {
+	session, ok := u.sessions[id]
+	return ok && session.inspected
+}
+
+func (u *usage) hasOtherApp(self rex.Device) bool {
+	for _, device := range u.apps {
+		if device != self {
+			return true
+		}
+	}
+	return false
 }
 
 // apply updates the state and returns the sessions whose user may have changed.

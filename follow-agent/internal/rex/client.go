@@ -3,6 +3,7 @@ package rex
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -22,7 +23,7 @@ import (
 const (
 	defaultCallTimeout      = 10 * time.Second
 	eventStopWaitDelay      = 3 * time.Second
-	defaultForwardStopDelay = 12 * time.Second // exceeds rex's 10s RPC timeout; 12s + 5s cleanup < launchd's 20s ExitTimeOut
+	defaultForwardStopDelay = 12 * time.Second // exceeds rex's 10s RPC timeout; 12s + 5s cleanup < launchd's 25s ExitTimeOut
 	maxStderrBytes          = 4096
 )
 
@@ -194,11 +195,134 @@ func (c *Client) SendSubscriptionProbe(ctx context.Context, label string) error 
 	return c.call(ctx, "client.set_label", req, nil)
 }
 
-// CloseOrphanedForwards runs `rex -S <host> forward close --orphaned -s <sessionID>`
-// to clear any server tunnel left orphaned after a forced kill, without touching
-// active forwards owned by other devices.
-func (c *Client) CloseOrphanedForwards(ctx context.Context, sessionID SessionID) error {
-	_, err := c.runCommand(ctx, "rex forward close --orphaned", nil, "forward", "close", "--orphaned", "-s", string(sessionID))
+// ForwardState is the server-reported state of a tunnel forward (`rex forward ls --json`).
+type ForwardState string
+
+const (
+	// ForwardStateActive means the client carrying the forward is currently connected.
+	ForwardStateActive ForwardState = "active"
+	// ForwardStateAway means the client disconnected recently and may still reconnect.
+	ForwardStateAway ForwardState = "away"
+	// ForwardStateOrphaned means no client carries the forward anymore.
+	ForwardStateOrphaned ForwardState = "orphaned"
+)
+
+// SSHAgentForward describes one `rex forward ssh-agent` tunnel block on a server.
+type SSHAgentForward struct {
+	SessionID SessionID
+	BlockID   BlockID
+	State     ForwardState
+}
+
+// ListSSHAgentForwards lists `rex forward ssh-agent` tunnel blocks in sessionID,
+// or across every session on the server when sessionID is empty.
+// Manual `rex forward new` tunnels lack `"ssh_agent": true` and are excluded.
+func (c *Client) ListSSHAgentForwards(ctx context.Context, sessionID SessionID) ([]SSHAgentForward, error) {
+	args := []string{"forward", "ls"}
+	if sessionID == "" {
+		args = append(args, "-A")
+	} else {
+		args = append(args, "-s", string(sessionID))
+	}
+	args = append(args, "--short=false", "--json")
+
+	raw, err := c.runCommand(ctx, "rex forward ls", nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Forwards []struct {
+			SessionID SessionID    `json:"session_id"`
+			BlockID   BlockID      `json:"block_id"`
+			State     ForwardState `json:"state"`
+			Direction string       `json:"direction"`
+		} `json:"forwards"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &resp); err != nil {
+		return nil, fmt.Errorf("decoding rex forward ls: %w: %v", ErrCommandFailed, err)
+	}
+
+	var forwards []SSHAgentForward
+	for _, entry := range resp.Forwards {
+		if entry.Direction != "remote" {
+			continue
+		}
+		sid := cmp.Or(entry.SessionID, sessionID)
+		if sid == "" || entry.BlockID == "" {
+			continue
+		}
+		isAgent, err := c.isSSHAgentForwardBlock(ctx, sid, entry.BlockID)
+		if err != nil {
+			return nil, err
+		}
+		if !isAgent {
+			continue
+		}
+		forwards = append(forwards, SSHAgentForward{
+			SessionID: sid,
+			BlockID:   entry.BlockID,
+			State:     entry.State,
+		})
+	}
+	return forwards, nil
+}
+
+func (c *Client) isSSHAgentForwardBlock(ctx context.Context, sessionID SessionID, blockID BlockID) (bool, error) {
+	req := struct {
+		SessionID SessionID `json:"session_id"`
+		BlockID   BlockID   `json:"block_id"`
+		Method    string    `json:"method"`
+	}{
+		SessionID: sessionID,
+		BlockID:   blockID,
+		Method:    "info",
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return false, fmt.Errorf("marshaling block.method request: %w: %v", ErrCommandFailed, err)
+	}
+
+	raw, stderr, err := c.runCommandRaw(ctx, body, "api", "call", "block.method", "-")
+	if err != nil {
+		if isMissingTarget(ctx, err, stderr) {
+			return false, nil
+		}
+		return false, wrapExecError("rex api call block.method", err, stderr)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	var info struct {
+		SSHAgent bool `json:"ssh_agent"`
+	}
+	if err := json.Unmarshal(trimmed, &info); err != nil {
+		return false, fmt.Errorf("decoding block.method response: %w: %v", ErrCommandFailed, err)
+	}
+	return info.SSHAgent, nil
+}
+
+func isMissingTarget(ctx context.Context, err error, stderr string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok {
+		return false
+	}
+	if exitErr.ExitCode() == 3 {
+		return true
+	}
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "not_found") ||
+		strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "status=404")
+}
+
+// CloseForward runs `rex -S <host> forward close -s <sessionID> <blockID>`
+// to close a specific forward tunnel block by ID.
+func (c *Client) CloseForward(ctx context.Context, sessionID SessionID, blockID BlockID) error {
+	_, err := c.runCommand(ctx, "rex forward close", nil, "forward", "close", "-s", string(sessionID), string(blockID))
 	return err
 }
 
@@ -227,6 +351,14 @@ func (c *Client) call(ctx context.Context, method string, in, out any) error {
 }
 
 func (c *Client) runCommand(ctx context.Context, op string, stdin []byte, args ...string) ([]byte, error) {
+	stdout, stderr, err := c.runCommandRaw(ctx, stdin, args...)
+	if err != nil {
+		return nil, wrapExecError(op, err, stderr)
+	}
+	return stdout, nil
+}
+
+func (c *Client) runCommandRaw(ctx context.Context, stdin []byte, args ...string) ([]byte, string, error) {
 	callCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -244,9 +376,9 @@ func (c *Client) runCommand(ctx context.Context, op string, stdin []byte, args .
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		return nil, wrapExecError(op, err, stderr.String())
+		return nil, stderr.String(), err
 	}
-	return stdout.Bytes(), nil
+	return stdout.Bytes(), "", nil
 }
 
 // EventStream reads newline-delimited JSON events from `rex events --all --json`.

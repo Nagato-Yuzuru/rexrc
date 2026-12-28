@@ -238,12 +238,12 @@ exit 1
 	}
 }
 
-func TestForwardForceKillAndCloseOrphaned(t *testing.T) {
+func TestForwardForceKillAndCloseForward(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	readyFile := filepath.Join(dir, "ready")
-	orphanClosedFile := filepath.Join(dir, "orphan-closed")
+	closedFile := filepath.Join(dir, "closed")
 
 	fakeBin := writeFakeRex(t, `
 if [ "$1" != "-S" ] || [ "$2" != "mac-mini" ]; then
@@ -253,8 +253,8 @@ fi
 shift 2
 
 if [ "$1" = "forward" ] && [ "$2" = "close" ]; then
-	if [ "$3" = "--orphaned" ] && [ "$4" = "-s" ] && [ "$5" = "session:1" ]; then
-		printf "closed" > "`+orphanClosedFile+`"
+	if [ "$3" = "-s" ] && [ "$4" = "session:1" ] && [ "$5" = "block:dead-1" ]; then
+		printf "closed" > "`+closedFile+`"
 		exit 0
 	fi
 	echo "unexpected forward close args: $*" >&2
@@ -292,12 +292,123 @@ done
 		t.Fatalf("fwd.Wait error = %v, want errors.Is(_, ErrForwardKilled)", waitErr)
 	}
 
-	if err := client.CloseOrphanedForwards(t.Context(), "session:1"); err != nil {
-		t.Fatalf("CloseOrphanedForwards: %v", err)
+	if err := client.CloseForward(t.Context(), "session:1", "block:dead-1"); err != nil {
+		t.Fatalf("CloseForward: %v", err)
 	}
-	marker, err := os.ReadFile(orphanClosedFile)
+	marker, err := os.ReadFile(closedFile)
 	if err != nil || string(marker) != "closed" {
-		t.Fatalf("CloseOrphanedForwards did not invoke --orphaned: marker=%q err=%v", string(marker), err)
+		t.Fatalf("CloseForward did not invoke forward close by ID: marker=%q err=%v", string(marker), err)
+	}
+}
+
+func TestListSSHAgentForwardsFiltersManualAndToleratesNotFound(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	localQueriedFile := filepath.Join(dir, "local-queried")
+
+	fakeBin := writeFakeRex(t, `
+if [ "$1" != "-S" ] || [ "$2" != "mac-mini" ]; then
+	echo "unexpected server args: $*" >&2
+	exit 2
+fi
+shift 2
+
+case "$1" in
+forward)
+	if [ "$2" != "ls" ]; then
+		echo "unexpected forward subcommand: $*" >&2
+		exit 2
+	fi
+	if [ "$3" = "-A" ] && [ "$4" = "--short=false" ] && [ "$5" = "--json" ]; then
+		cat <<'EOF'
+{
+  "forwards": [
+    {"session_id":"session:1","block_id":"block:agent-active","state":"active","direction":"remote"},
+    {"session_id":"session:1","block_id":"block:agent-away","state":"away","direction":"remote"},
+    {"session_id":"session:2","block_id":"block:agent-orphaned","state":"orphaned","direction":"remote"},
+    {"session_id":"session:1","block_id":"block:manual-r","state":"away","direction":"remote"},
+    {"session_id":"session:1","block_id":"block:manual-l","state":"active","direction":"local"},
+    {"session_id":"session:2","block_id":"block:vanished","state":"away","direction":"remote"}
+  ]
+}
+EOF
+		exit 0
+	fi
+	if [ "$3" = "-s" ] && [ "$4" = "session:fail" ] && [ "$5" = "--short=false" ] && [ "$6" = "--json" ]; then
+		echo '{"forwards":[{"session_id":"session:fail","block_id":"block:broken","state":"away","direction":"remote"}]}'
+		exit 0
+	fi
+	echo "unexpected forward ls args: $*" >&2
+	exit 2
+	;;
+api)
+	if [ "$2" != "call" ] || [ "$3" != "block.method" ] || [ "$4" != "-" ]; then
+		echo "unexpected api args: $*" >&2
+		exit 2
+	fi
+	stdin_body="$(cat)"
+	case "$stdin_body" in
+	*'"block_id":"block:manual-l"'*)
+		printf "queried" > "`+localQueriedFile+`"
+		exit 2
+		;;
+	*'"block_id":"block:agent-'*)
+		echo '{"flavor":"listen","ssh_agent":true,"connections":0}'
+		;;
+	*'"block_id":"block:manual-r"'*)
+		echo '{"flavor":"listen","address":"127.0.0.1:9000","connections":0}'
+		;;
+	*'"block_id":"block:vanished"'*)
+		echo 'Error: stream response "control-2" failed: block not found: block:vanished (status=404 code=not_found)' >&2
+		exit 3
+		;;
+	*'"block_id":"block:broken"'*)
+		echo 'Error: connection reset by peer' >&2
+		exit 1
+		;;
+	*)
+		echo "unexpected block.method stdin: $stdin_body" >&2
+		exit 2
+		;;
+	esac
+	;;
+*)
+	echo "unexpected subcommand: $*" >&2
+	exit 2
+	;;
+esac
+`)
+
+	client, err := rex.NewClient("mac-mini", rex.WithBinary(fakeBin))
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	got, err := client.ListSSHAgentForwards(t.Context(), "")
+	if err != nil {
+		t.Fatalf("ListSSHAgentForwards(all): %v", err)
+	}
+	want := []rex.SSHAgentForward{
+		{SessionID: "session:1", BlockID: "block:agent-active", State: rex.ForwardStateActive},
+		{SessionID: "session:1", BlockID: "block:agent-away", State: rex.ForwardStateAway},
+		{SessionID: "session:2", BlockID: "block:agent-orphaned", State: rex.ForwardStateOrphaned},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ListSSHAgentForwards = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ListSSHAgentForwards[%d] = %#v, want %#v", i, got[i], want[i])
+		}
+	}
+	if _, statErr := os.Stat(localQueriedFile); statErr == nil {
+		t.Fatal("ListSSHAgentForwards queried block.method for a local (-L) forward")
+	}
+
+	_, err = client.ListSSHAgentForwards(t.Context(), "session:fail")
+	if !errors.Is(err, rex.ErrCommandFailed) {
+		t.Fatalf("ListSSHAgentForwards(session:fail) error = %v, want errors.Is(_, ErrCommandFailed)", err)
 	}
 }
 
