@@ -423,7 +423,6 @@ func (s *supervisor) onListed(ctx context.Context, r hostsListed) {
 		logger:     s.logger,
 		pol:        s.pol,
 		local:      s.local,
-		saved:      r.hosts.Hosts,
 		covered:    covered,
 	}
 	s.wg.Go(func() {

@@ -17,7 +17,7 @@ The Rex app claims panes when you focus them. The Mac that claimed a pane last, 
 
 `follow-agent` merges `follow-agent.toml` and `follow-agent.local.toml` (gitignored) from `$XDG_CONFIG_HOME/rex` or `~/.config/rex`, and reloads on file edits or `SIGHUP`. Pass `--config FILE` (repeatable) to override those paths.
 
-Each rule sets `endpoint` (hostname or full Unix socket path glob), `host_id` (`server.status.host_id`), or both, plus an optional `account` (`server.whoami.account`). Fields in a rule combine with AND. `allow` rules combine with OR, and any matching `deny` rule wins. For bare hostnames without scheme or port, `allow` must match every origin Rex tries (`https:443`, `https:7297`, `http:7297`), while `deny` matches if any origin matches.
+Every `allow` rule requires `endpoint` (a network hostname/IP pattern or full Unix socket path glob), with optional `host_id` (`server.status.host_id`) and `account` (`server.whoami.account`) to narrow it. `deny` rules set `endpoint`, `host_id`, or both, plus an optional `account`. Fields in a rule combine with AND. `allow` rules combine with OR, and any matching `deny` rule wins. Network patterns support `*` globs in the hostname and path (ports must be literal numbers). For bare hostnames without scheme or port, `allow` must match every origin Rex tries (`https:443`, `https:7297`, `http:7297`) with an exact trailing dot on the hostname, while `deny` matches if any origin matches and ignores one trailing dot.
 
 ```toml
 #:schema ./follow-agent/schema.json

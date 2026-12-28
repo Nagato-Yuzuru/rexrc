@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -182,22 +185,22 @@ func Parse(data []byte, device rex.Device) (Policy, error) {
 		return Policy{}, fmt.Errorf("unknown key %q: %w", undecoded[0].String(), ErrInvalidConfig)
 	}
 
-	allow, err := compileRules("allow", raw.Allow)
+	allow, err := compileRules("allow", raw.Allow, true)
 	if err != nil {
 		return Policy{}, err
 	}
-	deny, err := compileRules("deny", raw.Deny)
+	deny, err := compileRules("deny", raw.Deny, false)
 	if err != nil {
 		return Policy{}, err
 	}
 
 	for _, devName := range slices.Sorted(maps.Keys(raw.Devices)) {
 		scope := raw.Devices[devName]
-		devAllow, err := compileRules("devices."+devName+".allow", scope.Allow)
+		devAllow, err := compileRules("devices."+devName+".allow", scope.Allow, true)
 		if err != nil {
 			return Policy{}, err
 		}
-		devDeny, err := compileRules("devices."+devName+".deny", scope.Deny)
+		devDeny, err := compileRules("devices."+devName+".deny", scope.Deny, false)
 		if err != nil {
 			return Policy{}, err
 		}
@@ -210,13 +213,13 @@ func Parse(data []byte, device rex.Device) (Policy, error) {
 	return Policy{allow: allow, deny: deny}, nil
 }
 
-func compileRules(scope string, rules []rawRule) ([]compiledRule, error) {
+func compileRules(scope string, rules []rawRule, requireEndpoint bool) ([]compiledRule, error) {
 	if len(rules) == 0 {
 		return nil, nil
 	}
 	out := make([]compiledRule, 0, len(rules))
 	for i, r := range rules {
-		compiled, err := compileRule(r)
+		compiled, err := compileRule(r, requireEndpoint)
 		if err != nil {
 			return nil, fmt.Errorf("%s[%d]: %w", scope, i, err)
 		}
@@ -225,7 +228,10 @@ func compileRules(scope string, rules []rawRule) ([]compiledRule, error) {
 	return out, nil
 }
 
-func compileRule(r rawRule) (compiledRule, error) {
+func compileRule(r rawRule, requireEndpoint bool) (compiledRule, error) {
+	if requireEndpoint && r.Endpoint == "" {
+		return compiledRule{}, fmt.Errorf("allow rule must set endpoint: %w", ErrInvalidConfig)
+	}
 	if r.Endpoint == "" && r.HostID == "" {
 		return compiledRule{}, fmt.Errorf("rule must set endpoint or host_id: %w", ErrInvalidConfig)
 	}
@@ -355,7 +361,7 @@ func (m netEndpointMatcher) matchAll(raw string) bool {
 	if !ok || (m.spec.user != "" && m.spec.user != target.user) {
 		return false
 	}
-	return m.matchHostAndPath(target) && !slices.ContainsFunc(target.origins(), func(o origin) bool {
+	return m.matchHostAndPath(target, true) && !slices.ContainsFunc(target.origins(), func(o origin) bool {
 		return !m.matchOrigin(o)
 	})
 }
@@ -365,17 +371,25 @@ func (m netEndpointMatcher) matchAny(raw string) bool {
 	if !ok || (m.spec.user != "" && target.user != "" && m.spec.user != target.user) {
 		return false
 	}
-	return m.matchHostAndPath(target) && slices.ContainsFunc(target.origins(), m.matchOrigin)
+	return m.matchHostAndPath(target, false) && slices.ContainsFunc(target.origins(), m.matchOrigin)
 }
 
-func (m netEndpointMatcher) matchHostAndPath(target netSpec) bool {
-	return globMatch(m.spec.host, target.host) &&
+func (m netEndpointMatcher) matchHostAndPath(target netSpec, exactTrailingDot bool) bool {
+	ruleHost := m.spec.host
+	targetHost := target.host
+	if !exactTrailingDot {
+		// DNS allows an optional trailing root dot; allow requires exact spelling, while
+		// deny blocks both forms so a trailing dot never bypasses a block rule.
+		ruleHost = strings.TrimSuffix(ruleHost, ".")
+		targetHost = strings.TrimSuffix(targetHost, ".")
+	}
+	return globMatch(ruleHost, targetHost) &&
 		(m.spec.urlPath == "" || globMatch(m.spec.urlPath, target.urlPath))
 }
 
 func (m netEndpointMatcher) matchOrigin(o origin) bool {
 	return (m.spec.scheme == "" || m.spec.scheme == o.scheme) &&
-		(m.spec.port == "" || globMatch(m.spec.port, o.port))
+		(m.spec.port == "" || m.spec.port == o.port)
 }
 
 func globMatch(pattern, value string) bool {
@@ -396,6 +410,8 @@ func bareNameOrigins() []origin {
 
 func (s netSpec) origins() []origin {
 	switch {
+	case s.scheme == "pair":
+		return []origin{{"pair", ""}}
 	case s.scheme == "" && s.port == "":
 		return bareNameOrigins()
 	case s.scheme == "":
@@ -411,27 +427,40 @@ func (s netSpec) origins() []origin {
 	}
 }
 
-// ExplicitAddresses returns the addresses Rex tries for a bare host name, each with
-// a scheme and port so that `rex -S` cannot read it as a host label.
-// It returns nil when endpoint is not a bare host name.
-func ExplicitAddresses(endpoint string) []string {
-	spec, ok := parseNetSpec(endpoint, false)
-	if !ok || spec.scheme != "" || spec.port != "" || spec.urlPath != "" {
+// DialAddresses returns the explicit addresses Rex should dial for endpoint so
+// `rex -S` cannot resolve a bare name as a saved host label.
+// Unix socket endpoints return [trimmed]; network endpoints expand every origin
+// as scheme://[user@]host:port[path] while preserving any trailing dot on host.
+// It returns nil when endpoint is not a valid saved endpoint.
+func DialAddresses(endpoint string) []string {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
 		return nil
 	}
-	name := strings.TrimSuffix(strings.TrimSpace(endpoint), "/")
-	var out []string
-	for _, o := range bareNameOrigins() {
-		out = append(out, o.scheme+"://"+name+":"+o.port)
+	if _, isUnix := UnixSocketPath(trimmed); isUnix {
+		return []string{trimmed}
+	}
+	spec, ok := parseNetSpec(trimmed, false)
+	if !ok {
+		return nil
+	}
+	if spec.scheme == "pair" {
+		return []string{"pair://" + spec.host}
+	}
+	host := spec.host
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	userPrefix := ""
+	if spec.user != "" {
+		userPrefix = spec.user + "@"
+	}
+	origins := spec.origins()
+	out := make([]string, 0, len(origins))
+	for _, o := range origins {
+		out = append(out, o.scheme+"://"+userPrefix+host+":"+o.port+spec.urlPath)
 	}
 	return out
-}
-
-// HasPort reports whether endpoint names a port, which makes `rex -S` treat it as
-// an address and never as a host label.
-func HasPort(endpoint string) bool {
-	spec, ok := parseNetSpec(endpoint, false)
-	return ok && spec.port != ""
 }
 
 func parseEndpointMatcher(pattern string) (endpointMatcher, error) {
@@ -446,7 +475,7 @@ func parseEndpointMatcher(pattern string) (endpointMatcher, error) {
 	if !ok {
 		return nil, fmt.Errorf("invalid network endpoint pattern %q: %w", pattern, ErrInvalidConfig)
 	}
-	for _, part := range []string{spec.host, spec.port, spec.urlPath} {
+	for _, part := range []string{spec.host, spec.urlPath} {
 		if part != "" {
 			if err := validateGlob(part); err != nil {
 				return nil, fmt.Errorf("invalid endpoint glob %q: %w: %v", pattern, ErrInvalidConfig, err)
@@ -501,133 +530,265 @@ type netSpec struct {
 
 func parseNetSpec(raw string, allowGlob bool) (netSpec, bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+	if s == "" {
 		return netSpec{}, false
 	}
 	if _, isUnix := UnixSocketPath(s); isUnix {
 		return netSpec{}, false
 	}
-
-	var spec netSpec
-	rest := s
-	if scheme, after, hasScheme := strings.Cut(s, "://"); hasScheme {
-		if scheme == "" || strings.EqualFold(scheme, "unix") {
-			return netSpec{}, false
-		}
-		spec.scheme = strings.ToLower(scheme)
-		rest = after
-	}
-	if spec.scheme == "pair" {
-		if rest == "" || (!allowGlob && !plainName(rest)) {
-			return netSpec{}, false
-		}
-		spec.host = strings.ToLower(rest)
-		return spec, true
-	}
-
-	authority, urlPath := splitAuthorityAndPath(rest)
-	// "~/x.sock" would otherwise parse as a host named "~" and never match the socket.
-	if authority == "" || strings.HasPrefix(authority, "~") {
+	if strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) || strings.ContainsAny(s, "?#\\%") {
 		return netSpec{}, false
 	}
-	spec.urlPath = urlPath
+	// "~/x.sock" would otherwise parse as a host named "~" and never match the socket.
+	if strings.HasPrefix(s, "~") {
+		return netSpec{}, false
+	}
 
-	user, host, port, ok := parseAuthority(authority, allowGlob)
+	schemeIdx := strings.Index(s, "://")
+	slashIdx := strings.IndexByte(s, '/')
+	hasScheme := schemeIdx >= 0 && (slashIdx < 0 || schemeIdx < slashIdx)
+	toParse := "//" + s
+	rawAuthority, _, _ := strings.Cut(s, "/")
+	if hasScheme {
+		if schemeIdx == 0 {
+			return netSpec{}, false
+		}
+		toParse = s
+		rawAuthority, _, _ = strings.Cut(s[schemeIdx+len("://"):], "/")
+	}
+	if strings.Count(rawAuthority, "@") > 1 {
+		return netSpec{}, false
+	}
+
+	u, err := url.Parse(toParse)
+	if err != nil || u.Opaque != "" || strings.EqualFold(u.Scheme, "unix") {
+		return netSpec{}, false
+	}
+	if u.Scheme == "pair" {
+		return parsePairSpec(u, allowGlob)
+	}
+
+	user, ok := parseNetUser(u.User)
 	if !ok {
 		return netSpec{}, false
 	}
-	spec.user = user
-	spec.host = host
-	spec.port = port
-	return spec, true
-}
-
-func splitAuthorityAndPath(rest string) (string, string) {
-	authority, p, hasSlash := strings.Cut(rest, "/")
-	if !hasSlash || p == "" {
-		return authority, ""
+	host, port, ok := splitAndValidateHostPort(u, allowGlob)
+	if !ok {
+		return netSpec{}, false
 	}
-	return authority, "/" + p
+	if hasScheme && port == "" && !hasKnownDefaultPort(u.Scheme) {
+		return netSpec{}, false
+	}
+	urlPath, ok := normalizeURLPath(u.Path, allowGlob)
+	if !ok {
+		return netSpec{}, false
+	}
+
+	return netSpec{
+		scheme:  u.Scheme,
+		user:    user,
+		host:    host,
+		port:    port,
+		urlPath: urlPath,
+	}, true
 }
 
-func parseAuthority(authority string, allowGlob bool) (string, string, string, bool) {
-	var user string
-	hostPort := authority
-	if u, afterAt, hasAt := strings.Cut(authority, "@"); hasAt {
-		if u == "" || strings.Contains(afterAt, "@") {
-			return "", "", "", false
+func parsePairSpec(u *url.URL, allowGlob bool) (netSpec, bool) {
+	if u.User != nil || u.Path != "" || u.Host == "" || strings.Contains(u.Host, ":") {
+		return netSpec{}, false
+	}
+	host := strings.ToLower(u.Host)
+	if !validHostName(host, allowGlob) {
+		return netSpec{}, false
+	}
+	return netSpec{scheme: "pair", host: host}, true
+}
+
+func parseNetUser(userinfo *url.Userinfo) (string, bool) {
+	if userinfo == nil {
+		return "", true
+	}
+	if _, hasPass := userinfo.Password(); hasPass {
+		return "", false
+	}
+	user := userinfo.Username()
+	if user == "" || !validUserName(user) {
+		return "", false
+	}
+	return user, true
+}
+
+func validUserName(user string) bool {
+	for i := range len(user) {
+		c := user[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isPunct := c == '.' || c == '-' || c == '_'
+		if !isAlpha && !isDigit && !isPunct {
+			return false
 		}
-		user = u
-		hostPort = afterAt
 	}
-	host, port, ok := splitHostPortSpec(hostPort, allowGlob)
-	if !ok || host == "" {
-		return "", "", "", false
-	}
-	if !allowGlob && (!plainName(host) || !plainName(user)) {
-		return "", "", "", false
-	}
-	return user, host, port, true
+	return true
 }
 
-// plainName reports whether s has only characters that every URL parser reads the same
-// way. Rex could take a name such as "evil.com#.ts.net" to mean another host than
-// the one matched here.
-func plainName(s string) bool {
-	return !strings.ContainsFunc(s, func(r rune) bool {
-		alphanumeric := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
-		return !alphanumeric && !strings.ContainsRune(".-_:", r)
-	})
-}
-
-func splitHostPortSpec(hostPort string, allowGlob bool) (string, string, bool) {
-	if host, port, handled, ok := splitBracketedIPv6(hostPort, allowGlob); handled {
-		return host, port, ok
-	}
-	if strings.Count(hostPort, ":") == 0 {
-		return strings.ToLower(hostPort), "", true
-	}
-	if before, after, ok := strings.CutLast(hostPort, ":"); ok && !strings.Contains(before, ":") {
-		if !validPortSpec(after, allowGlob) {
-			return "", "", false
-		}
-		return strings.ToLower(before), after, true
-	}
-	return "", "", false
-}
-
-func splitBracketedIPv6(hostPort string, allowGlob bool) (string, string, bool, bool) {
-	if !strings.HasPrefix(hostPort, "[") {
-		return "", "", false, false
-	}
-	closeIdx := strings.IndexByte(hostPort, ']')
-	if closeIdx <= 1 || !strings.Contains(hostPort[:closeIdx], ":") {
-		return "", "", false, false
-	}
-	inside := strings.ToLower(hostPort[1:closeIdx])
-	tail := hostPort[closeIdx+1:]
-	if tail == "" {
-		return inside, "", true, true
-	}
-	port, hasColon := strings.CutPrefix(tail, ":")
-	if !hasColon || !validPortSpec(port, allowGlob) {
-		return "", "", true, false
-	}
-	return inside, port, true, true
-}
-
-func validPortSpec(port string, allowGlob bool) bool {
-	if port == "" {
+func hasKnownDefaultPort(scheme string) bool {
+	switch scheme {
+	case "https", "http", "ssh":
+		return true
+	default:
 		return false
 	}
-	for _, r := range port {
-		if r >= '0' && r <= '9' {
-			continue
+}
+
+func splitAndValidateHostPort(u *url.URL, allowGlob bool) (string, string, bool) {
+	if u.Host == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		port, ok := parseBracketedPort(u.Host)
+		if !ok {
+			return "", "", false
 		}
-		if allowGlob && (r == '*' || r == '?' || r == '[' || r == ']' || r == '-') {
-			continue
+		host, ok := normalizeBracketedIPv6(strings.ToLower(u.Hostname()))
+		return host, port, ok
+	}
+
+	var port string
+	switch strings.Count(u.Host, ":") {
+	case 0:
+	case 1:
+		_, rawPort, _ := strings.Cut(u.Host, ":")
+		var ok bool
+		port, ok = normalizePort(rawPort)
+		if !ok {
+			return "", "", false
 		}
+	default:
+		return "", "", false
+	}
+
+	host, ok := normalizeHostOrIPv4(strings.ToLower(u.Hostname()), allowGlob)
+	return host, port, ok
+}
+
+func parseBracketedPort(rawHost string) (string, bool) {
+	_, afterBracket, hasClose := strings.Cut(rawHost, "]")
+	if !hasClose {
+		return "", false
+	}
+	if afterBracket == "" {
+		return "", true
+	}
+	rawPort, hasColon := strings.CutPrefix(afterBracket, ":")
+	if !hasColon {
+		return "", false
+	}
+	return normalizePort(rawPort)
+}
+
+func normalizePort(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return "", false
+		}
+	}
+	n, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil || n == 0 {
+		return "", false
+	}
+	return strconv.FormatUint(n, 10), true
+}
+
+func normalizeBracketedIPv6(hostname string) (string, bool) {
+	addr, err := netip.ParseAddr(hostname)
+	if err != nil || !addr.Is6() || addr.Zone() != "" {
+		return "", false
+	}
+	return addr.Unmap().String(), true
+}
+
+func normalizeHostOrIPv4(hostname string, allowGlob bool) (string, bool) {
+	if hostname == "" {
+		return "", false
+	}
+	if addr, err := netip.ParseAddr(hostname); err == nil {
+		if !addr.Is4() {
+			return "", false
+		}
+		return addr.String(), true
+	}
+	if !validHostName(hostname, allowGlob) {
+		return "", false
+	}
+	return hostname, true
+}
+
+func validHostName(hostname string, allowGlob bool) bool {
+	trimmed := strings.TrimSuffix(hostname, ".")
+	if trimmed == "" || strings.HasSuffix(trimmed, ".") {
+		return false
+	}
+	var lastLabel string
+	for label := range strings.SplitSeq(trimmed, ".") {
+		if label == "" || !validHostLabel(label, allowGlob) {
+			return false
+		}
+		lastLabel = label
+	}
+	// Reject non-canonical numeric/hex/short IPv4 forms (e.g. 10.0.0.05, 10.0.5, 0x0a000005)
+	// that netip.ParseAddr rejects but OS resolvers still resolve as IPv4.
+	if !strings.Contains(hostname, "*") && isNumericHostLabel(lastLabel) {
 		return false
 	}
 	return true
+}
+
+func validHostLabel(label string, allowGlob bool) bool {
+	for i := range len(label) {
+		c := label[i]
+		isAlpha := c >= 'a' && c <= 'z'
+		isDigit := c >= '0' && c <= '9'
+		isPunct := c == '-' || c == '_'
+		isWild := allowGlob && c == '*'
+		if !isAlpha && !isDigit && !isPunct && !isWild {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericHostLabel(label string) bool {
+	if hexDigits, isHex := strings.CutPrefix(label, "0x"); isHex && hexDigits != "" {
+		return !strings.ContainsFunc(hexDigits, func(r rune) bool {
+			return (r < '0' || r > '9') && (r < 'a' || r > 'f')
+		})
+	}
+	return !strings.ContainsFunc(label, func(r rune) bool {
+		return r < '0' || r > '9'
+	})
+}
+
+func normalizeURLPath(rawPath string, allowGlob bool) (string, bool) {
+	if rawPath == "" {
+		return "", true
+	}
+	if strings.ContainsAny(rawPath, "?[]") {
+		return "", false
+	}
+	if !allowGlob && strings.Contains(rawPath, "*") {
+		return "", false
+	}
+	cleaned := path.Clean(rawPath)
+	if cleaned == "/" || cleaned == "." {
+		return "", true
+	}
+	if _, err := path.Match(cleaned, ""); err != nil {
+		return "", false
+	}
+	return cleaned, true
 }

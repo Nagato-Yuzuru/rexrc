@@ -67,7 +67,7 @@ func TestDenyAppliesToServerReachedAfterReconnect(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, allowTailnet)
-		box := h.addRemote("box.ts.net", "host-a")
+		box := h.addRemote("https://box.ts.net:443", "host-a")
 		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 		h.start(t)
 		requireForwarding(t, box, true, "start")
@@ -87,7 +87,7 @@ func TestForwardRetryVerifiesServerWhileStreamStaysUp(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, "[[allow]]\nendpoint = \"*.ts.net\"\nhost_id = \"host-a\"\n")
-		box := h.addRemote("box.ts.net", "host-a")
+		box := h.addRemote("https://box.ts.net:443", "host-a")
 		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 		h.start(t)
 		requireForwarding(t, box, true, "start")
@@ -106,7 +106,7 @@ func TestDenyAppliesWhileHostListFails(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, allowTailnet)
-		box := h.addRemote("box.ts.net", "host-a")
+		box := h.addRemote("https://box.ts.net:443", "host-a")
 		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 		h.start(t)
 		requireForwarding(t, box, true, "start")
@@ -126,7 +126,7 @@ func TestHalfSavedPolicyIsNotLoaded(t *testing.T) {
 		if err := os.WriteFile(h.localPath.String(), []byte(deny), 0o600); err != nil {
 			t.Fatalf("writing initial local policy: %v", err)
 		}
-		box := h.addRemote("box.ts.net", "host-a")
+		box := h.addRemote("https://box.ts.net:443", "host-a")
 		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 		h.start(t)
 		requireForwarding(t, box, false, "start")
@@ -149,7 +149,7 @@ func TestFailsOverWhenFollowedEndpointDies(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, allowTailnet+"[[allow]]\nendpoint = \"/tmp/lab.sock\"\n")
 		sock := h.addRemote("unix:///tmp/lab.sock", "host-lab")
-		tail := h.addRemote("lab.ts.net", "host-lab")
+		tail := h.addRemote("https://lab.ts.net:443", "host-lab")
 		h.sockets[fspath.MustParse("/tmp/lab.sock")] = true // a dead ssh tunnel leaves its socket file behind
 		h.local.setHosts(rex.SavedHost{Label: "lab", Endpoints: []string{"unix:///tmp/lab.sock", "lab.ts.net"}})
 		h.start(t)
@@ -167,8 +167,8 @@ func TestRemovalDoesNotWaitForSlowProbes(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, allowTailnet)
-		box := h.addRemote("box.ts.net", "host-a")
-		asleep := h.addRemote("asleep.ts.net", "host-asleep")
+		box := h.addRemote("https://box.ts.net:443", "host-a")
+		asleep := h.addRemote("https://asleep.ts.net:443", "host-asleep")
 		asleep.statusDelay = time.Hour
 		sleeping := rex.SavedHost{Label: "asleep", Endpoints: []string{"asleep.ts.net"}}
 		h.local.setHosts(sleeping, rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
@@ -185,7 +185,7 @@ func TestEndpointThatOnceReachedSelfIsProbedAgain(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t, allowTailnet)
-		box := h.addRemote("box.ts.net", "host-self")
+		box := h.addRemote("https://box.ts.net:443", "host-self")
 		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
 		h.start(t)
 		requireForwarding(t, box, false, "while it leads to this machine")
@@ -199,14 +199,24 @@ func TestEndpointThatOnceReachedSelfIsProbedAgain(t *testing.T) {
 func TestEndpointSpelledLikeLabelIsDialedExplicitly(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		h := newHarness(t, allowTailnet)
+		h := newHarness(t, allowTailnet+"[[allow]]\nendpoint = \"devbox\"\n")
 		viaLabel := h.addRemote("box.ts.net", "host-lan")
 		direct := h.addRemote("https://box.ts.net:443", "host-box")
-		h.local.setHosts(rex.SavedHost{Label: "box.ts.net", Endpoints: []string{"10.0.0.5:7297", "box.ts.net"}})
+		devboxViaLabel := h.addRemote("devbox", "host-other")
+		devboxDirect := h.addRemote("https://devbox:443", "host-devbox")
+		h.local.setHosts(
+			rex.SavedHost{Label: "box.ts.net", Endpoints: []string{"10.0.0.5:7297", "box.ts.net"}},
+			rex.SavedHost{Label: "devbox", Endpoints: []string{"10.0.0.6:7297"}},
+			rex.SavedHost{Label: "other", Endpoints: []string{"devbox"}},
+		)
 		h.start(t)
 		requireForwarding(t, direct, true, "explicit address")
+		requireForwarding(t, devboxDirect, true, "explicit devbox address")
 		if calls, _ := viaLabel.probeCounts(); calls != 0 {
 			t.Fatalf("dialed the ambiguous name %d times, want 0", calls)
+		}
+		if calls, _ := devboxViaLabel.probeCounts(); calls != 0 {
+			t.Fatalf("dialed bare devbox %d times, want 0", calls)
 		}
 	})
 }
