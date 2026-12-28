@@ -94,9 +94,16 @@ func (w *hostWatcher) close() {
 
 func (w *hostWatcher) watchStream(ctx context.Context, source follow.EventSource, isLocal bool) {
 	bo := follow.NewBackoff()
+	var lastFailure error
+	onConnected := func() {
+		if isLocal && lastFailure != nil {
+			w.logger.Info("local host list event stream connected")
+			lastFailure = nil
+		}
+	}
 	for {
 		started := time.Now()
-		err := w.consumeStream(ctx, source, isLocal)
+		err := w.consumeStream(ctx, source, isLocal, onConnected)
 		if ctx.Err() != nil {
 			return
 		}
@@ -104,6 +111,10 @@ func (w *hostWatcher) watchStream(ctx context.Context, source follow.EventSource
 			bo.Reset()
 		}
 		delay := bo.NextBackOff()
+		if isLocal && (lastFailure == nil || lastFailure.Error() != err.Error()) {
+			w.logger.Warn("local host list event stream unavailable; retrying", "err", err)
+			lastFailure = err
+		}
 		w.logger.Debug("host list event stream ended; retrying",
 			"backoff_ms", delay.Milliseconds(),
 			"err", err,
@@ -116,7 +127,7 @@ func (w *hostWatcher) watchStream(ctx context.Context, source follow.EventSource
 	}
 }
 
-func (w *hostWatcher) consumeStream(ctx context.Context, source follow.EventSource, isLocal bool) error {
+func (w *hostWatcher) consumeStream(ctx context.Context, source follow.EventSource, isLocal bool, onConnected func()) error {
 	stream, err := follow.OpenLiveFeed(ctx, source, w.logger)
 	if err != nil {
 		return err
@@ -125,6 +136,7 @@ func (w *hostWatcher) consumeStream(ctx context.Context, source follow.EventSour
 		_ = stream.Close() //nolint:errcheck // closing broken or cancelled stream during teardown
 	}()
 
+	onConnected()
 	w.wake(isLocal)
 	for {
 		ev, err := stream.Next()

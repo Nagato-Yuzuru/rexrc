@@ -863,3 +863,81 @@ func TestSIGHUPAlwaysLogsRepeatedBrokenPolicyWhileWatcherDeduplicates(t *testing
 		}
 	})
 }
+
+func TestLocalHostStreamLogsFailureAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, allowTailnet)
+		box := h.addRemote("https://box.ts.net:443", "host-box")
+		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
+		h.local.setOpenEventsErr(errors.New("fixture server unavailable"))
+		h.start(t)
+		synctest.Wait()
+
+		const warning = "local host list event stream unavailable; retrying"
+		const recovery = "local host list event stream connected"
+
+		if got := h.logs.countAttr(slog.LevelWarn, warning, "err", "fixture server unavailable"); got != 1 {
+			t.Fatalf("initial connection warning count = %d, want 1", got)
+		}
+		if box.isForwarding("s1") {
+			t.Fatal("host followed before local stream connected")
+		}
+
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelWarn, warning, "", ""); got != 1 {
+			t.Fatalf("unchanged failure warning count = %d, want 1", got)
+		}
+
+		h.local.setOpenEventsErr(errors.New("fixture executable unavailable"))
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelWarn, warning, "err", "fixture executable unavailable"); got != 1 {
+			t.Fatalf("changed failure warning count = %d, want 1", got)
+		}
+		if got := h.logs.countAttr(slog.LevelInfo, recovery, "", ""); got != 0 {
+			t.Fatalf("recovery logged before connection = %d, want 0", got)
+		}
+
+		h.local.setOpenEventsErr(nil)
+		time.Sleep(20 * time.Second)
+		requireForwarding(t, box, true, "local stream recovered")
+		if got := h.logs.countAttr(slog.LevelInfo, recovery, "", ""); got != 1 {
+			t.Fatalf("recovery log count = %d, want 1", got)
+		}
+
+		h.local.setOpenEventsErr(errors.New("fixture server unavailable"))
+		h.local.dropStream()
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelWarn, warning, "err", "fixture server unavailable"); got != 2 {
+			t.Fatalf("second outage warning count = %d, want 2", got)
+		}
+		h.local.setOpenEventsErr(nil)
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		if got := h.logs.countAttr(slog.LevelInfo, recovery, "", ""); got != 2 {
+			t.Fatalf("second recovery log count = %d, want 2", got)
+		}
+	})
+}
+
+func TestLocalHostStreamHealthyStartIsQuiet(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, allowTailnet)
+		box := h.addRemote("https://box.ts.net:443", "host-box")
+		h.local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
+		h.start(t)
+		requireForwarding(t, box, true, "healthy start")
+		if got := h.logs.countAttr(slog.LevelWarn, "local host list event stream unavailable; retrying", "", ""); got != 0 {
+			t.Fatalf("healthy startup warning count = %d, want 0", got)
+		}
+		if got := h.logs.countAttr(slog.LevelInfo, "local host list event stream connected", "", ""); got != 0 {
+			t.Fatalf("healthy startup recovery count = %d, want 0", got)
+		}
+	})
+}
