@@ -72,11 +72,6 @@ func (p Path) LogValue() slog.Value {
 	return slog.StringValue(p.clean)
 }
 
-// ToSlash returns p separated by forward slashes.
-func (p Path) ToSlash() string {
-	return filepath.ToSlash(p.clean)
-}
-
 // Base returns the last element of p, or "" for the zero Path.
 func (p Path) Base() string {
 	if p.IsZero() {

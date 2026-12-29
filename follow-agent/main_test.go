@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
-	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/hosts"
 )
 
 func TestParseFlags(t *testing.T) {
@@ -95,9 +95,9 @@ func TestRunRejectsBadInputAndSetsLogLevel(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	cfgPath := dir + "/policy.toml"
-	if err := os.WriteFile(cfgPath, []byte(""), 0o600); err != nil {
-		t.Fatalf("writing policy: %v", err)
+	cfgPath := dir + "/hosts.toml"
+	if err := os.WriteFile(cfgPath, []byte("hosts = []\n"), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
 	}
 	fakeRex := dir + "/fake-rex"
 	if err := os.WriteFile(fakeRex, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -129,16 +129,16 @@ func TestRunRejectsBadInputAndSetsLogLevel(t *testing.T) {
 	}
 }
 
-func TestResolvePolicySources(t *testing.T) {
+func TestResolveConfigSources(t *testing.T) {
 	xdgDir := fspath.MustParse(t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", xdgDir.String())
 
-	defaults, err := resolvePolicySources(nil)
+	defaults, err := resolveConfigSources(nil)
 	if err != nil {
-		t.Fatalf("resolvePolicySources(nil): %v", err)
+		t.Fatalf("resolveConfigSources(nil): %v", err)
 	}
-	wantDefaults := []policy.Source{
-		{Path: xdgDir.Join("rex", "follow-agent.toml"), Optional: true},
+	wantDefaults := []hosts.Source{
+		{Path: xdgDir.Join("rex", "follow-agent.toml"), Optional: false},
 		{Path: xdgDir.Join("rex", "follow-agent.local.toml"), Optional: true},
 	}
 	if !slices.Equal(defaults, wantDefaults) {
@@ -149,11 +149,11 @@ func TestResolvePolicySources(t *testing.T) {
 		fspath.MustParse("/custom/one.toml"),
 		fspath.MustParse("/custom/two.toml"),
 	}
-	explicit, err := resolvePolicySources(explicitInput)
+	explicit, err := resolveConfigSources(explicitInput)
 	if err != nil {
-		t.Fatalf("resolvePolicySources(explicit): %v", err)
+		t.Fatalf("resolveConfigSources(explicit): %v", err)
 	}
-	wantExplicit := []policy.Source{
+	wantExplicit := []hosts.Source{
 		{Path: fspath.MustParse("/custom/one.toml"), Optional: false},
 		{Path: fspath.MustParse("/custom/two.toml"), Optional: false},
 	}

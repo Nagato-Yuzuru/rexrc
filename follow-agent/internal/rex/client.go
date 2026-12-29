@@ -139,30 +139,6 @@ func (c *Client) ServerStatus(ctx context.Context) (ServerStatus, error) {
 	return status, nil
 }
 
-// ServerAccount calls `server.whoami` and returns the OS account the server runs as.
-func (c *Client) ServerAccount(ctx context.Context) (string, error) {
-	var resp struct {
-		Account string `json:"account"`
-	}
-	if err := c.call(ctx, "server.whoami", nil, &resp); err != nil {
-		return "", err
-	}
-	return resp.Account, nil
-}
-
-// ListHosts runs `rex hosts list --json` to read saved remote hosts.
-func (c *Client) ListHosts(ctx context.Context) (HostList, error) {
-	raw, err := c.runCommand(ctx, "rex hosts list", nil, "hosts", "list", "--json")
-	if err != nil {
-		return HostList{}, err
-	}
-	var list HostList
-	if err := json.Unmarshal(bytes.TrimSpace(raw), &list); err != nil {
-		return HostList{}, fmt.Errorf("decoding rex hosts list: %w: %v", ErrCommandFailed, err)
-	}
-	return list, nil
-}
-
 // ListSessions calls `session.list` on the target server.
 func (c *Client) ListSessions(ctx context.Context) ([]Session, error) {
 	var resp struct {

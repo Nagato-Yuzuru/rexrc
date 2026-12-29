@@ -72,11 +72,6 @@ func TestParseEvent(t *testing.T) {
 			want: rex.SessionDestroyed{SessionID: "session:s9"},
 		},
 		{
-			name: "hosts_changed",
-			line: `{"type":"hosts_changed","payload":{"hash":"abc123"}}`,
-			want: rex.HostsChanged{},
-		},
-		{
 			name: "oversized unrelated block event becomes IgnoredEvent",
 			line: `{"type":"session_event","payload":{"session_id":"session:s1","event":{"type":"block_event","payload":{"text":"` + hugeText + `"}}}}`,
 			want: rex.IgnoredEvent{Type: "block_event"},

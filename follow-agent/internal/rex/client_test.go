@@ -412,72 +412,9 @@ esac
 	}
 }
 
-func TestLocalClientDiscoveryAndIdentityCalls(t *testing.T) {
-	t.Parallel()
-
-	fakeBin := writeFakeRex(t, `
-case "$1" in
-hosts)
-	if [ "$2" != "list" ] || [ "$3" != "--json" ]; then
-		echo "unexpected hosts args: $*" >&2
-		exit 2
-	fi
-	echo '{"home":{"endpoint":"unix:///tmp/local.sock","this_machine":true,"reached":true},"hosts":[{"host":{"id":"host:1","label":"lab","endpoints":["unix:///tmp/lab.sock","lab.tail.ts.net"]}}]}'
-	;;
-api)
-	case "$3" in
-	server.status)
-		echo '{"host_id":"host-uuid-self","tailscale":{"dns_name":"self.tail.ts.net"},"listeners":[{"endpoint":"unix:///tmp/local.sock","addresses":["/tmp/local.sock"]}]}'
-		;;
-	server.whoami)
-		echo '{"principal":{"kind":"peer","transport":"unix","display":"uid 501"},"account":"yuzuru"}'
-		;;
-	*)
-		echo "unexpected local api method: $3" >&2
-		exit 2
-		;;
-	esac
-	;;
-*)
-	echo "unexpected args without -S: $*" >&2
-	exit 2
-	;;
-esac
-`)
-
-	localClient, err := rex.NewClient("", rex.WithBinary(fakeBin))
-	if err != nil {
-		t.Fatalf("NewClient(local): %v", err)
-	}
-
-	status, err := localClient.ServerStatus(t.Context())
-	if err != nil {
-		t.Fatalf("ServerStatus: %v", err)
-	}
-	if status.HostID != "host-uuid-self" {
-		t.Fatalf("ServerStatus = %#v", status)
-	}
-
-	account, err := localClient.ServerAccount(t.Context())
-	if err != nil {
-		t.Fatalf("ServerAccount: %v", err)
-	}
-	if account != "yuzuru" {
-		t.Fatalf("ServerAccount = %q, want yuzuru", account)
-	}
-
-	hosts, err := localClient.ListHosts(t.Context())
-	if err != nil {
-		t.Fatalf("ListHosts: %v", err)
-	}
-	if !hosts.Home.ThisMachine || len(hosts.Hosts) != 1 || len(hosts.Hosts[0].Host.Endpoints) != 2 {
-		t.Fatalf("ListHosts = %#v", hosts)
-	}
-}
-
 func TestOnlyLocalClientIgnoresRexServerVariable(t *testing.T) {
 	t.Setenv("REX_SERVER", "devbox.ts.net")
-	fakeBin := writeFakeRex(t, `printf '{"host_id":"%s"}' "${REX_SERVER-unset}"`)
+	fakeBin := writeFakeRex(t, `printf '{"host_id":"%s","listeners":[]}' "${REX_SERVER-unset}"`)
 
 	for host, want := range map[rex.Host]rex.HostID{"": "unset", "mac-mini": "devbox.ts.net"} {
 		client, err := rex.NewClient(host, rex.WithBinary(fakeBin))

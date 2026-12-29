@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
-	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/hosts"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/supervisor"
 )
@@ -111,18 +111,6 @@ func (s *logSink) count(level slog.Level, message, dir string) int {
 	return s.countAttr(level, message, "dir", dir)
 }
 
-func (s *logSink) findHostRecords(label string) []logRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []logRecord
-	for _, rec := range s.records {
-		if rec.attrs["label"] == label || rec.attrs["host"] == label {
-			out = append(out, rec)
-		}
-	}
-	return out
-}
-
 func waitForLogCount(t *testing.T, s *logSink, level slog.Level, message, dir string, want int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -137,153 +125,97 @@ func waitForLogCount(t *testing.T, s *logSink, level slog.Level, message, dir st
 	}
 }
 
+func startWithRealWatcher(t *testing.T, box *fakeRemote, logger *slog.Logger, sources ...hosts.Source) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- supervisor.Run(ctx, supervisor.Env{
+			Local: newFakeRemote("host-self"),
+			NewClient: func(address rex.Host) (supervisor.HostClient, error) {
+				if address == "ssh://box" {
+					return box, nil
+				}
+				return nil, errors.New("unknown address " + string(address))
+			},
+		}, supervisor.Config{
+			Device:      "Laptop",
+			AgentSocket: fspath.MustParse("/tmp/1p.sock"),
+			Sources:     sources,
+			Logger:      logger,
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("supervisor.Run: %v", err)
+		}
+	})
+}
+
+func mkdir(t *testing.T, dir fspath.Path) {
+	t.Helper()
+	if err := os.MkdirAll(dir.String(), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+}
+
 func TestRealFSNotifyReloadsDirectEditsAtomicRenamesAndSymlinks(t *testing.T) {
 	t.Parallel()
 
+	const without = "hosts = []\n"
+	with := hostsTOML("ssh://box")
+
 	root := fspath.MustParse(t.TempDir())
-	configDir := root.Join("rex")
-	if err := os.MkdirAll(configDir.String(), 0o755); err != nil {
-		t.Fatalf("mkdir configDir: %v", err)
-	}
-	sharedPath := configDir.Join("follow-agent.toml")
-	localPath := configDir.Join("follow-agent.local.toml")
-
-	dotfilesDir := root.Join("dotfiles")
-	if err := os.MkdirAll(dotfilesDir.String(), 0o755); err != nil {
-		t.Fatalf("mkdir dotfiles: %v", err)
-	}
-	realDotfile := dotfilesDir.Join("policy.toml")
-	if err := os.WriteFile(realDotfile.String(), []byte("[[allow]]\nendpoint = \"*.ts.net\"\n"), 0o600); err != nil {
-		t.Fatalf("writing dotfile: %v", err)
-	}
-	if err := os.Symlink(realDotfile.String(), sharedPath.String()); err != nil {
-		t.Fatalf("symlink sharedPath: %v", err)
+	configDir, dotfiles := root.Join("rex"), root.Join("dotfiles")
+	mkdir(t, configDir)
+	mkdir(t, dotfiles)
+	shared, local := configDir.Join("follow-agent.toml"), configDir.Join("follow-agent.local.toml")
+	target := dotfiles.Join("hosts.toml")
+	writeFile(t, target, with)
+	if err := os.Symlink(target.String(), shared.String()); err != nil {
+		t.Fatalf("symlink: %v", err)
 	}
 
-	local := newFakeLocal("host-self")
-	box := newFakeRemote("host-box", "yuzuru", "Laptop")
-	local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
+	box := newFakeRemote("host-box")
+	startWithRealWatcher(t, box, slog.New(slog.DiscardHandler),
+		hosts.Source{Path: shared}, hosts.Source{Path: local, Optional: true})
+	waitForForwardState(t, box, true, "initial symlinked config")
 
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		done <- supervisor.Run(ctx, supervisor.Env{
-			Local: local,
-			NewClient: func(ep rex.Host) (supervisor.HostClient, error) {
-				if ep == "https://box.ts.net:443" {
-					return box, nil
-				}
-				return nil, errors.New("unknown endpoint " + string(ep))
-			},
-		}, supervisor.Config{
-			Device:      "Laptop",
-			AgentSocket: fspath.MustParse("/tmp/1p.sock"),
-			PolicySources: []policy.Source{
-				{Path: sharedPath, Optional: true},
-				{Path: localPath, Optional: true},
-			},
-			Logger: slog.New(slog.DiscardHandler),
-		})
-	}()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("supervisor.Run: %v", err)
-		}
-	})
-
-	waitForForwardState(t, box, true, "initial symlinked policy")
-
-	// 1. Direct write to a regular policy file stops forwarding.
-	if err := os.WriteFile(localPath.String(), []byte("[[deny]]\nendpoint = \"box.ts.net\"\n"), 0o600); err != nil {
-		t.Fatalf("direct write localPath: %v", err)
-	}
-	waitForForwardState(t, box, false, "direct write adding deny")
-
-	// 2. Direct in-place edit clearing deny resumes forwarding.
-	if err := os.WriteFile(localPath.String(), []byte("# cleared local deny\n"), 0o600); err != nil {
-		t.Fatalf("direct edit localPath: %v", err)
-	}
-	waitForForwardState(t, box, true, "direct edit clearing deny")
-
-	// 3. Replacing policy file via atomic rename stops forwarding.
-	atomicWriteFile(t, localPath, "[[deny]]\nendpoint = \"box.ts.net\"\n")
-	waitForForwardState(t, box, false, "first atomic rename adding deny")
-
-	// 4. Second atomic rename replacing the inode again proves directory watch stays live.
-	atomicWriteFile(t, localPath, "# cleared local deny\n")
-	waitForForwardState(t, box, true, "second atomic rename clearing deny")
-
-	// 5. Editing the symlink's target file directly triggers live reload.
-	if err := os.WriteFile(realDotfile.String(), []byte("# no allow rules\n"), 0o600); err != nil {
-		t.Fatalf("updating symlink target: %v", err)
-	}
-	waitForForwardState(t, box, false, "editing symlink target in dotfilesDir")
-
-	// 6. Replacing the symlink's target file via atomic rename restores forwarding.
-	atomicWriteFile(t, realDotfile, "[[allow]]\nendpoint = \"*.ts.net\"\n")
-	waitForForwardState(t, box, true, "replacing symlink target via atomic rename")
+	writeFile(t, target, without)
+	waitForForwardState(t, box, false, "editing the symlink's target")
+	writeFile(t, local, with)
+	waitForForwardState(t, box, true, "creating the local file")
+	writeFile(t, local, without)
+	waitForForwardState(t, box, false, "editing the local file in place")
+	atomicWriteFile(t, local, with)
+	waitForForwardState(t, box, true, "replacing the local file")
+	atomicWriteFile(t, local, without)
+	waitForForwardState(t, box, false, "replacing the local file again")
+	atomicWriteFile(t, target, with)
+	waitForForwardState(t, box, true, "replacing the symlink's target")
 }
 
-func TestRealFSNotifyMissingPolicyDirLogsWarnOnce(t *testing.T) {
+func TestRealFSNotifyMissingConfigDirLogsWarnOnce(t *testing.T) {
 	t.Parallel()
 
 	root := fspath.MustParse(t.TempDir())
-	presentDir := root.Join("present")
-	if err := os.MkdirAll(presentDir.String(), 0o755); err != nil {
-		t.Fatalf("mkdir presentDir: %v", err)
-	}
-	presentPath := presentDir.Join("follow-agent.toml")
-	if err := os.WriteFile(presentPath.String(), []byte("[[allow]]\nendpoint = \"*.ts.net\"\n"), 0o600); err != nil {
-		t.Fatalf("writing presentPath: %v", err)
-	}
-
+	shared := root.Join("follow-agent.toml")
+	writeFile(t, shared, hostsTOML("ssh://box"))
 	missingDir := root.Join("missing")
-	missingPath := missingDir.Join("follow-agent.toml")
-	missingLocalPath := missingDir.Join("follow-agent.local.toml")
 
-	local := newFakeLocal("host-self")
-	box := newFakeRemote("host-box", "yuzuru", "Laptop")
-	local.setHosts(rex.SavedHost{Label: "box", Endpoints: []string{"box.ts.net"}})
-
+	box := newFakeRemote("host-box")
 	sink := &logSink{}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		done <- supervisor.Run(ctx, supervisor.Env{
-			Local: local,
-			NewClient: func(ep rex.Host) (supervisor.HostClient, error) {
-				if ep == "https://box.ts.net:443" {
-					return box, nil
-				}
-				return nil, errors.New("unknown endpoint " + string(ep))
-			},
-		}, supervisor.Config{
-			Device:      "Laptop",
-			AgentSocket: fspath.MustParse("/tmp/1p.sock"),
-			PolicySources: []policy.Source{
-				{Path: presentPath, Optional: true},
-				{Path: missingPath, Optional: true},
-				{Path: missingLocalPath, Optional: true},
-			},
-			Logger: slog.New(sink.handler()),
-		})
-	}()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("supervisor.Run: %v", err)
-		}
-	})
+	startWithRealWatcher(t, box, slog.New(sink.handler()),
+		hosts.Source{Path: shared}, hosts.Source{Path: missingDir.Join("hosts.toml"), Optional: true})
+	waitForForwardState(t, box, true, "present config")
+	const message = "failed to watch config directory"
+	waitForLogCount(t, sink, slog.LevelWarn, message, missingDir.String(), 1)
 
-	waitForForwardState(t, box, true, "present policy active")
-	waitForLogCount(t, sink, slog.LevelWarn, "failed to watch policy directory", missingDir.String(), 1)
-
-	// Triggering a resync event on another watched file must not re-warn for missingDir.
-	atomicWriteFile(t, presentPath, "[[deny]]\nendpoint = \"box.ts.net\"\n")
-	waitForForwardState(t, box, false, "present policy atomic rename")
-
-	if got := sink.count(slog.LevelWarn, "failed to watch policy directory", missingDir.String()); got != 1 {
-		t.Fatalf("missing policy dir warning count = %d, want 1", got)
+	// Replacing the other file rebuilds the watch plan, which must not warn again.
+	atomicWriteFile(t, shared, "hosts = []\n")
+	waitForForwardState(t, box, false, "replaced config")
+	if got := sink.count(slog.LevelWarn, message, missingDir.String()); got != 1 {
+		t.Fatalf("missing config dir warnings = %d, want 1", got)
 	}
 }
