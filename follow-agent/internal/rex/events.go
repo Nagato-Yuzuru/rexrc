@@ -61,32 +61,6 @@ type ServerStatus struct {
 	HostID HostID `json:"host_id"`
 }
 
-// HostList is the output of `rex hosts list --json`.
-type HostList struct {
-	Home  HomeStatus        `json:"home"`
-	Hosts []ListedHostEntry `json:"hosts"`
-}
-
-// HomeStatus describes the user's Rex home server from `rex hosts list --json`.
-type HomeStatus struct {
-	Endpoint    string `json:"endpoint"`
-	ThisMachine bool   `json:"this_machine"`
-	Reached     bool   `json:"reached"`
-}
-
-// ListedHostEntry wraps a saved host in `rex hosts list --json`.
-type ListedHostEntry struct {
-	Host SavedHost `json:"host"`
-}
-
-// SavedHost describes one configured host in `rex hosts list --json`.
-type SavedHost struct {
-	ID        string   `json:"id"`
-	Label     string   `json:"label"`
-	Endpoints []string `json:"endpoints"`
-	HostID    HostID   `json:"host_id"`
-}
-
 // SessionView is the layout snapshot returned by `session.view`.
 type SessionView struct {
 	SessionID      SessionID `json:"session_id"`
@@ -191,11 +165,6 @@ type SessionDestroyed struct {
 
 func (SessionDestroyed) isEvent() {}
 
-// HostsChanged fires when the server's saved host list changes.
-type HostsChanged struct{}
-
-func (HostsChanged) isEvent() {}
-
 // IgnoredEvent represents any valid Rex event outside follow-agent's domain.
 type IgnoredEvent struct {
 	Type string
@@ -245,8 +214,6 @@ func ParseEvent(line []byte) (Event, error) {
 			return nil, fmt.Errorf("decoding session_destroyed: %w: %v", ErrInvalidEvent, err)
 		}
 		return ev, nil
-	case "hosts_changed":
-		return HostsChanged{}, nil
 	default:
 		return IgnoredEvent{Type: outer.Type}, nil
 	}

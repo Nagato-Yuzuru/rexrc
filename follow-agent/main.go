@@ -18,7 +18,7 @@ import (
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/follow"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
-	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/policy"
+	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/hosts"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/rex"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/supervisor"
 )
@@ -90,7 +90,7 @@ func parseFlags(args []string, errOut io.Writer) (cliOptions, error) {
 	logLevel := slog.LevelInfo
 
 	fs.Var(&agent, "agent", "local SSH agent Unix socket path to forward (required)")
-	fs.Var(&configs, "config", "TOML policy file path (repeatable; defaults to follow-agent.toml + follow-agent.local.toml in Rex config dir)")
+	fs.Var(&configs, "config", "TOML config file path (repeatable; defaults to follow-agent.toml + follow-agent.local.toml in Rex config dir)")
 	fs.StringVar(&device, "device", "", "Rex app device label (defaults to macOS ComputerName)")
 	fs.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum log level (debug, info, warn, error)")
 	fs.Var(&rexBin, "rex", "path to rex CLI executable")
@@ -116,11 +116,11 @@ func parseFlags(args []string, errOut io.Writer) (cliOptions, error) {
 	}, nil
 }
 
-func resolvePolicySources(explicit []fspath.Path) ([]policy.Source, error) {
+func resolveConfigSources(explicit []fspath.Path) ([]hosts.Source, error) {
 	if len(explicit) > 0 {
-		sources := make([]policy.Source, 0, len(explicit))
+		sources := make([]hosts.Source, 0, len(explicit))
 		for _, p := range explicit {
-			sources = append(sources, policy.Source{Path: p, Optional: false})
+			sources = append(sources, hosts.Source{Path: p, Optional: false})
 		}
 		return sources, nil
 	}
@@ -129,8 +129,8 @@ func resolvePolicySources(explicit []fspath.Path) ([]policy.Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []policy.Source{
-		{Path: configDir.Join("follow-agent.toml"), Optional: true},
+	return []hosts.Source{
+		{Path: configDir.Join("follow-agent.toml"), Optional: false},
 		{Path: configDir.Join("follow-agent.local.toml"), Optional: true},
 	}, nil
 }
@@ -194,7 +194,7 @@ func run(
 	if logLevel != nil {
 		logLevel.Set(opts.logLevel)
 	}
-	sources, err := resolvePolicySources(opts.configs)
+	sources, err := resolveConfigSources(opts.configs)
 	if err != nil {
 		return err
 	}
@@ -222,12 +222,12 @@ func run(
 	}
 	logger.Info("starting follow-agent",
 		"device", string(opts.device),
-		"policy_files", sourcePaths,
+		"config_files", sourcePaths,
 		"agent_socket", opts.agentSocket,
 	)
 
 	env := supervisor.Env{
-		Local: followClient{localClient},
+		Local: localClient,
 		NewClient: func(endpoint rex.Host) (supervisor.HostClient, error) {
 			c, clientErr := rex.NewClient(endpoint, clientOpts...)
 			if clientErr != nil {
@@ -239,7 +239,7 @@ func run(
 	if err := supervisor.Run(ctx, env, supervisor.Config{
 		Device:        opts.device,
 		AgentSocket:   opts.agentSocket,
-		PolicySources: sources,
+		Sources:       sources,
 		ReloadSignals: reloadSignals,
 		Logger:        logger,
 	}); err != nil {

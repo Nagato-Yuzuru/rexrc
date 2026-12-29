@@ -118,7 +118,7 @@ func (u *usage) apply(ev rex.Event) []rex.SessionID {
 	case rex.ClientLeft:
 		delete(u.apps, e.ClientID)
 		return u.sessionsOwnedBy(e.ClientID)
-	case rex.HostsChanged, rex.IgnoredEvent:
+	case rex.IgnoredEvent:
 	}
 	return nil
 }

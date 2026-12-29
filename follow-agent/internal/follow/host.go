@@ -273,7 +273,7 @@ func (c *hostConn) onEvent(ctx context.Context, ev rex.Event) {
 		c.forwards.onBlockClosed(e.SessionID, e.BlockID)
 	case rex.SessionDestroyed:
 		c.cancelViewRetry(e.SessionID)
-	case rex.BlockOwnerChanged, rex.ClientUpserted, rex.ClientLeft, rex.HostsChanged, rex.IgnoredEvent:
+	case rex.BlockOwnerChanged, rex.ClientUpserted, rex.ClientLeft, rex.IgnoredEvent:
 	}
 
 	affected := c.usage.apply(ev)
