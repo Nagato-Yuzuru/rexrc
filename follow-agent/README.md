@@ -32,7 +32,7 @@ hosts = [
 - If several addresses lead to one server, the first to answer is used. Another one takes over when it stops working.
 - Globs are not supported.
 
-`follow-agent` reloads on file edits or `SIGHUP`. If `follow-agent.toml` is missing or either file is invalid, it does not start, or keeps the current hosts if it is already running. To stop all forwards, set `hosts = []`.
+`follow-agent` reloads on file edits or `SIGHUP`. It also checks the files every 30 seconds, in case an edit was not reported, such as after a config symlink is pointed at another file. If `follow-agent.toml` is missing or either file is invalid, it does not start, or keeps the current hosts if it is already running. To stop all forwards, set `hosts = []`.
 
 Pass `--config FILE` (repeatable) to use other files instead. All of them must exist.
 
@@ -44,7 +44,6 @@ Pass `--config FILE` (repeatable) to use other files instead. All of them must e
 - Any server that answers at a listed address gets your agent. The config does not pin its `host_id`.
 - An address that led to this Mac, or to a server already followed through another address, is not probed again until the list changes, that other address fails, or `follow-agent` restarts.
 - Another address takes over only when the event stream of the one in use breaks. While that stream stays up, forwards that fail are retried through the same address.
-- After the config directory is recreated, or a config symlink (or a symlinked directory on its path) is pointed somewhere else, file edits may go unnoticed. Send `SIGHUP` after each edit, or restart `follow-agent`. Until then, the old hosts stay in use, including any that the new file removes.
 
 ## Per-command override
 

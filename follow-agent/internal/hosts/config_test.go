@@ -5,6 +5,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/fspath"
 	"github.com/Nagato-Yuzuru/rexrc/follow-agent/internal/hosts"
@@ -55,6 +56,31 @@ func TestLoadMergesFilesAndFingerprintsChanges(t *testing.T) {
 	writeConfig(t, local, `hosts = [`)
 	if got, err := hosts.Load(sources); !errors.Is(err, hosts.ErrInvalidConfig) || got != nil {
 		t.Fatalf("Load with a broken local file = (%v, %v), want ErrInvalidConfig", got, err)
+	}
+}
+
+func TestFingerprintSeesRepointedSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := fspath.MustParse(t.TempDir())
+	link := dir.Join("link.toml")
+	sources := []hosts.Source{{Path: link}}
+	modTime := time.Unix(1_700_000_000, 0)
+	var prints []hosts.Fingerprint
+	for _, name := range []string{"a.toml", "b.toml"} {
+		target := dir.Join(name)
+		writeConfig(t, target, "hosts = []")
+		if err := os.Chtimes(target.String(), modTime, modTime); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(link.String()) //nolint:errcheck // missing the first time
+		if err := os.Symlink(target.String(), link.String()); err != nil {
+			t.Fatal(err)
+		}
+		prints = append(prints, hosts.Stat(sources))
+	}
+	if prints[0].Equal(prints[1]) {
+		t.Fatal("fingerprint did not change when the symlink was pointed at a file with the same size and time")
 	}
 }
 

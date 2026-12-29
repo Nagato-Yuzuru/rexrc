@@ -8,7 +8,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -26,32 +25,35 @@ type Source struct {
 	Optional bool // a missing optional file adds no hosts
 }
 
-type fileStamp struct {
-	exists  bool
-	size    int64
-	modTime time.Time
-}
-
 // Fingerprint records the stat metadata of config files to detect edits.
 type Fingerprint struct {
-	files []fileStamp
+	files []os.FileInfo // nil for a missing file
 }
 
 // Equal reports whether f and other observed identical file metadata.
 func (f Fingerprint) Equal(other Fingerprint) bool {
-	return slices.Equal(f.files, other.files)
+	return slices.EqualFunc(f.files, other.files, sameVersion)
+}
+
+// sameVersion also compares file identity, because a symlink can be repointed to
+// a file with the same size and modification time.
+func sameVersion(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // Stat captures the current metadata of sources. A file that cannot be read
 // counts as missing, and Load reports why.
 func Stat(sources []Source) Fingerprint {
-	stamps := make([]fileStamp, len(sources))
+	files := make([]os.FileInfo, len(sources))
 	for i, src := range sources {
 		if info, err := os.Stat(src.Path.String()); err == nil {
-			stamps[i] = fileStamp{exists: true, size: info.Size(), modTime: info.ModTime()}
+			files[i] = info
 		}
 	}
-	return Fingerprint{files: stamps}
+	return Fingerprint{files: files}
 }
 
 //go:generate go test -run=^TestCommittedSchemaMatchesCode$ -update

@@ -491,6 +491,104 @@ func TestHalfSavedConfigIsNotLoaded(t *testing.T) {
 	})
 }
 
+const unreportedEdit = "found a config edit that no file event reported"
+
+func TestUnreportedEditsApplyWithin30Seconds(t *testing.T) {
+	t.Parallel()
+	symlink := func(t *testing.T, target, link fspath.Path) {
+		t.Helper()
+		if err := os.Symlink(target.String(), link.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func(t *testing.T, path fspath.Path) {
+		t.Helper()
+		if err := os.RemoveAll(path.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(t *testing.T, config fspath.Path)
+	}{
+		{"symlink pointed at another file", func(t *testing.T, config fspath.Path) {
+			target := config.Dir().Join("other.toml")
+			writeFile(t, target, hostsTOML("new.ts.net"))
+			remove(t, config)
+			symlink(t, target, config)
+		}},
+		{"directory deleted and recreated", func(t *testing.T, config fspath.Path) {
+			remove(t, config.Dir())
+			mkdir(t, config.Dir())
+			writeFile(t, config, hostsTOML("new.ts.net"))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				first := h.sharedPath.Dir().Join("first.toml")
+				writeFile(t, first, hostsTOML("old.ts.net"))
+				remove(t, h.sharedPath)
+				symlink(t, first, h.sharedPath)
+				before := h.addRemote("https://old.ts.net:443", "host-old")
+				after := h.addRemote("https://new.ts.net:443", "host-new")
+				h.start(t)
+				requireForwarding(t, before, true, "start")
+
+				tc.edit(t, h.sharedPath)
+				time.Sleep(31 * time.Second)
+				requireForwarding(t, before, false, "removed host")
+				requireForwarding(t, after, true, "added host")
+				time.Sleep(10 * time.Minute)
+				if got := h.logs.countAttr(slog.LevelWarn, unreportedEdit, "", ""); got != 1 {
+					t.Fatalf("logged the unreported edit %d times, want 1", got)
+				}
+			})
+		})
+	}
+}
+
+func TestPeriodicCheckLetsASaveFinish(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, "box.ts.net")
+		box := h.addRemote("https://box.ts.net:443", "host-box")
+		h.start(t)
+
+		// The file is empty when the check runs, and complete 100ms later.
+		time.Sleep(30*time.Second - time.Millisecond)
+		writeFile(t, h.sharedPath, "")
+		time.Sleep(100 * time.Millisecond)
+		writeFile(t, h.sharedPath, hostsTOML("box.ts.net", "other.ts.net"))
+		time.Sleep(time.Minute)
+		requireForwarding(t, box, true, "after the save")
+		if got := box.startCount(); got != 1 {
+			t.Fatalf("forward started %d times, want 1: the empty file was loaded", got)
+		}
+	})
+}
+
+func TestPeriodicCheckIsSilentAboutKnownState(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t, "box.ts.net")
+		h.start(t)
+		h.save(t, h.sharedPath, "hosts = [\n")
+		// The event arrives just before the check, which must not take the edit for a missed one.
+		time.Sleep(29*time.Second + 750*time.Millisecond)
+		writeFile(t, h.sharedPath, "hosts = []\n")
+		h.configEvents <- struct{}{}
+		time.Sleep(10 * time.Minute)
+		if got := h.logs.countAttr(slog.LevelWarn, unreportedEdit, "", ""); got != 0 {
+			t.Errorf("logged %d unreported edits, want 0", got)
+		}
+		if got := h.logs.countAttr(slog.LevelWarn, "failed to load config; keeping the current hosts", "", ""); got != 1 {
+			t.Errorf("logged the broken file %d times, want 1", got)
+		}
+	})
+}
+
 func TestInvalidInitialConfigFailsFast(t *testing.T) {
 	t.Parallel()
 

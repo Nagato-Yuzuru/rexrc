@@ -22,6 +22,7 @@ const (
 	probeTimeout        = 5 * time.Second
 	maxConcurrentProbes = 8
 	configSettleDelay   = 150 * time.Millisecond // coalesces non-atomic truncate+write saves after a file event
+	configCheckInterval = 30 * time.Second       // bounds how long an edit that no file event reported goes unnoticed
 	restartResetAfter   = time.Minute            // how long a worker must run before its address is retried quickly again
 )
 
@@ -145,6 +146,10 @@ func (s *supervisor) run(ctx context.Context) {
 	settle := time.NewTimer(configSettleDelay)
 	settle.Stop()
 	defer settle.Stop()
+	settling := false   // settle is running
+	unreported := false // only the periodic check found the edit that settle waits for
+	check := time.NewTicker(configCheckInterval)
+	defer check.Stop()
 
 	for {
 		select {
@@ -152,12 +157,19 @@ func (s *supervisor) run(ctx context.Context) {
 			return
 		case <-s.fileEvents:
 			settle.Reset(configSettleDelay)
-		case <-settle.C:
-			if s.files.changed() {
-				s.loadConfig(false)
+			settling, unreported = true, false
+		case <-check.C:
+			// The edit may still be in progress, so let it settle too.
+			if !settling && s.files.changed() {
+				settle.Reset(configSettleDelay)
+				settling, unreported = true, true
 			}
+		case <-settle.C:
+			settling = false
+			s.applyEdit(unreported)
 		case <-s.cfg.ReloadSignals:
 			settle.Stop()
+			settling = false
 			s.logger.Info("received reload signal; reloading config")
 			s.loadConfig(true)
 		case id := <-s.localID:
@@ -196,6 +208,17 @@ func (s *supervisor) reconcile(ctx context.Context) {
 			s.startProbe(ctx, address, entry, 0)
 		}
 	}
+}
+
+// applyEdit loads the config files if they changed since the last load.
+func (s *supervisor) applyEdit(unreported bool) {
+	if !s.files.changed() {
+		return
+	}
+	if unreported {
+		s.logger.Warn("found a config edit that no file event reported")
+	}
+	s.loadConfig(false)
 }
 
 // loadConfig applies the config files, or keeps the current list if they are
