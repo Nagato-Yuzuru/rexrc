@@ -136,7 +136,8 @@ type BlockOwnerChanged struct {
 func (BlockOwnerChanged) isEvent() {}
 
 // BlockClosed fires when a block closes or its window moves to another session.
-// No BlockOwnerChanged accompanies it.
+// The session it leaves gets no BlockOwnerChanged. After a move, the destination
+// session gets one naming the client that moved the window.
 type BlockClosed struct {
 	SessionID SessionID `json:"-"`
 	BlockID   BlockID   `json:"block_id"`
